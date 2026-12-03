@@ -1,0 +1,21 @@
+# Python & venv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Secrets & local runtime state
+.env
+.tmp-antigravity/
+downloads/
+browser-profile/
+storage_state.json
+site_list_cache.json
+acl_cache.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
