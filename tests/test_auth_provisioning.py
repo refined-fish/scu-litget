@@ -44,6 +44,7 @@ def test_config_saves_and_deletes_credentials(tmp_path: Path) -> None:
     raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
     assert raw["account"] == {"username": "2024001", "password": "pw-secret"}
     assert cfg.credential_status()["saved"] is True
+    assert "*" in cfg.credential_status()["username"]
     assert cfg.credentials() == Credentials("2024001", "pw-secret", "config")
 
     assert cfg.delete_credentials() is True
@@ -108,7 +109,8 @@ def test_auth_save_writes_config(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     res = auth.auth_save_credentials(" 2024001 ", "pw-secret", config=cfg)
     assert res["saved"] is True
-    assert res["username"] == "2024001"
+    assert res["username"] == "20***01"
+    assert "*" in res["username"]
     assert cfg.credentials() is not None
 
 

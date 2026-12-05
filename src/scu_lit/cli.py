@@ -20,6 +20,7 @@ from .auth import (
     auth_logout,
     auth_save_credentials,
     auth_status,
+    ensure_scu_session,
     run_with_scu_auth_retry,
 )
 from .config import CARSI_DS_URL, AppConfig, ConfigError
@@ -39,6 +40,7 @@ from .institutional import (
     fetch_institutional_pdf,
     fetch_institutional_text,
 )
+from .identifiers import parse_identifier
 from .metadata import resolve_paper
 from .models import make_error, make_ok
 from .onboarding import (
@@ -71,6 +73,21 @@ def _split_csv(raw: str | None) -> list[str] | None:
         return None
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     return parts or None
+
+
+async def _preflight_scu_auth(args: argparse.Namespace, config: AppConfig) -> None:
+    """Fail before metadata/network work when a non-arXiv command has no SCU session."""
+    try:
+        parsed = parse_identifier(args.identifier)
+    except ValueError:
+        return  # the command handler will return the normal identifier error
+    if parsed.kind == "arxiv":
+        return
+    await ensure_scu_session(
+        config,
+        headed=bool(getattr(args, "headed", False)),
+        auto_login=not bool(getattr(args, "no_auto_login", False)),
+    )
 
 
 def _read_password(args: argparse.Namespace, *, prompt: str = "密码: ") -> str:
@@ -107,6 +124,7 @@ async def _cmd_info(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     config = AppConfig.load(args.output)
+    await _preflight_scu_auth(args, config)
     parsed, meta, plan = await resolve_paper(args.identifier, config)
     out_dir = Path(args.output).expanduser() if args.output else config.default_output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -131,8 +149,9 @@ async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         config,
         headed=args.headed,
         auto_login=not args.no_auto_login,
+        requires_scu_auth=plan.scu_channel != "arxiv",
     )
-    inst_res["tier"] = f"scu_{plan.scu_channel}"
+    inst_res["tier"] = "arxiv" if plan.scu_channel == "arxiv" else f"scu_{plan.scu_channel}"
     inst_res["access_plan"] = plan.to_dict()
     inst_res["metadata"] = meta.to_dict()
     return make_ok(inst_res), 0
@@ -140,6 +159,7 @@ async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 async def _cmd_text(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     config = AppConfig.load(args.output)
+    await _preflight_scu_auth(args, config)
     parsed, meta, plan = await resolve_paper(args.identifier, config)
     out_dir = Path(args.output).expanduser() if args.output else config.default_output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -162,10 +182,11 @@ async def _cmd_text(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         config,
         headed=args.headed,
         auto_login=not args.no_auto_login,
+        requires_scu_auth=plan.scu_channel != "arxiv",
     )
     return make_ok(
         {
-            "tier": f"scu_{plan.scu_channel}",
+            "tier": "arxiv" if plan.scu_channel == "arxiv" else f"scu_{plan.scu_channel}",
             "source": render_meta.get("source"),
             "markdown_path": str(md_path.resolve()),
             "pdf_path": render_meta.get("pdf_path") or (str(pdf_path.resolve()) if pdf_path.is_file() else None),
@@ -178,6 +199,7 @@ async def _cmd_text(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 async def _cmd_assets(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     config = AppConfig.load(args.output)
+    await _preflight_scu_auth(args, config)
     parsed, meta, plan = await resolve_paper(args.identifier, config)
     out_dir = Path(args.output).expanduser() if args.output else config.default_output_dir
     assets_dir = out_dir / f"{parsed.slug}_assets"
@@ -289,8 +311,6 @@ async def _cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 async def _cmd_setup(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     config = AppConfig.load()
     skill_res = install_global_skill(
-        include_claude=args.claude,
-        include_codex=args.codex,
         custom_skill_dir=args.skill_dir,
     )
     browser_res = setup_cloakbrowser(config, args.browser)
@@ -324,8 +344,6 @@ async def _cmd_setup(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 async def _cmd_install_skill(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     res = install_global_skill(
-        include_claude=args.claude,
-        include_codex=args.codex,
         custom_skill_dir=args.skill_dir,
     )
     return make_ok(res), 0
@@ -377,6 +395,7 @@ async def _cmd_uninstall(args: argparse.Namespace) -> tuple[dict[str, Any], int]
             config.storage_state_path,
             config.site_list_cache_path,
             config.acl_cache_path,
+            config.session_check_path,
             config.device_id_path,
             config.onboarding_path,
             config.config_path,
@@ -533,15 +552,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="install",
         help="Install/check the CloakBrowser 0.6.5 kernel (default) or skip",
     )
-    p_setup.add_argument("--claude", action="store_true", help="Also install skill into ~/.claude/skills")
-    p_setup.add_argument("--codex", action="store_true", help="Also install skill into ~/.codex/skills")
-    p_setup.add_argument("--skill-dir", help="Install skill into a custom directory instead of default global paths")
+    p_setup.add_argument("--skill-dir", help="Install skill into a custom directory instead of ~/.agents/skills")
     p_setup.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
     # install-skill
-    p_install_skill = sub.add_parser("install-skill", help="Install literature-retrieval skill into user global directories")
-    p_install_skill.add_argument("--claude", action="store_true", help="Also install skill into ~/.claude/skills")
-    p_install_skill.add_argument("--codex", action="store_true", help="Also install skill into ~/.codex/skills")
+    p_install_skill = sub.add_parser("install-skill", help="Install literature-retrieval skill into ~/.agents/skills")
     p_install_skill.add_argument("--skill-dir", help="Custom target skill directory")
     p_install_skill.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 

@@ -7,7 +7,7 @@ SKIP_INIT=0
 LOCAL=0
 for arg in "$@"; do
   case "$arg" in
-    --login|--claude|--codex)
+    --login)
       SETUP_ARGS+=("$arg")
       ;;
     --browser=install|--browser=skip)
@@ -21,7 +21,7 @@ for arg in "$@"; do
       ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: install.sh [--login] [--claude] [--codex] [--skip-init] [--local] [--browser=install|skip]" >&2
+      echo "Usage: install.sh [--login] [--skip-init] [--local] [--browser=install|skip]" >&2
       exit 1
       ;;
   esac

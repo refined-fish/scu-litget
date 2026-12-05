@@ -29,6 +29,30 @@ BROWSER_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
 
+_SESSION_CHECK_TIMEOUT_SEC = 3.0
+_SESSION_CHECK_TTL_SEC = 45.0
+
+
+def _read_session_check(config: AppConfig) -> dict[str, Any] | None:
+    try:
+        data = json.loads(config.session_check_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_session_check(config: AppConfig, *, state_mtime: int, alive: bool) -> None:
+    try:
+        config.ensure_data_dir()
+        tmp = config.session_check_path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps({"state_mtime": state_mtime, "checked_at": time.time(), "alive": alive}),
+            encoding="utf-8",
+        )
+        tmp.replace(config.session_check_path)
+    except OSError:
+        pass
+
 
 # --------------------------------------------------------------------------- storage_state I/O
 
@@ -52,6 +76,10 @@ def save_storage_state(config: AppConfig, state: dict[str, Any]) -> None:
         secure_data_file(tmp)
         tmp.replace(config.storage_state_path)
         secure_data_file(config.storage_state_path)
+        try:
+            config.session_check_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------- cookie conversion
@@ -152,10 +180,32 @@ async def webvpn_session_alive(client: httpx.AsyncClient) -> bool:
 
 
 async def check_webvpn_session(config: AppConfig) -> bool:
+    """Quickly check the WebVPN session, with a short negative/positive cache.
+
+    A stale session is common and each CLI invocation would otherwise wait for the HTTP timeout.
+    The cache is keyed by the storage_state mtime and is cleared whenever the state is saved.
+    """
     if not config.storage_state_path.is_file():
         return False
-    async with session_client(config, timeout=min(config.http_timeout, 10.0)) as client:
-        return await webvpn_session_alive(client)
+    try:
+        state_mtime = int(config.storage_state_path.stat().st_mtime_ns)
+    except OSError:
+        return False
+
+    cached = _read_session_check(config)
+    if cached and cached.get("state_mtime") == state_mtime:
+        age = time.time() - float(cached.get("checked_at") or 0)
+        if 0 <= age <= _SESSION_CHECK_TTL_SEC and isinstance(cached.get("alive"), bool):
+            return bool(cached["alive"])
+
+    alive = False
+    try:
+        async with session_client(config, timeout=min(config.http_timeout, _SESSION_CHECK_TIMEOUT_SEC)) as client:
+            alive = await webvpn_session_alive(client)
+    except Exception:
+        alive = False
+    _write_session_check(config, state_mtime=state_mtime, alive=alive)
+    return alive
 
 
 def save_site_list_cache(config: AppConfig, payload: Any) -> int:

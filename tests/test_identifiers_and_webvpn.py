@@ -71,6 +71,17 @@ def test_reconstruct_openalex_abstract() -> None:
     assert make_safe_slug("10.1038/s41586-020-2649-2") == "10.1038_s41586-020-2649-2"
 
 
+def test_arxiv_plan_uses_canonical_arxiv_url() -> None:
+    meta = PaperMetadata(arxiv_id="1706.03762", landing_url="https://arxiv.org/abs/1706.03762")
+    plan = AccessPlan(
+        recommended_tier="arxiv_direct",
+        scu_channel="arxiv",
+        webvpn_supported=None,
+        carsi_target_url=None,
+    )
+    assert build_institutional_target_url(meta, plan) == "https://arxiv.org/abs/1706.03762"
+
+
 def test_nature_doi_routes_via_springer_link_on_webvpn() -> None:
     meta = PaperMetadata(
         doi="10.1038/s41584-023-01000-9",

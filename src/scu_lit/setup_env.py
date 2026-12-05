@@ -88,11 +88,9 @@ def locate_bundled_skill_dir() -> Path:
 def default_global_skill_targets(
     home: Path | None = None,
     *,
-    include_claude: bool = False,
-    include_codex: bool = False,
     custom_skill_dir: str | Path | None = None,
 ) -> list[Path]:
-    """Return user-level global skill directories so the skill works across all projects."""
+    """Return the single user-level Skill directory (`.agents/skills` unless custom)."""
     if custom_skill_dir is not None and str(custom_skill_dir).strip():
         custom_path = Path(custom_skill_dir).expanduser()
         if custom_path.name == SKILL_NAME:
@@ -100,15 +98,17 @@ def default_global_skill_targets(
         return [custom_path / SKILL_NAME]
 
     base_home = Path(home).expanduser() if home is not None else Path.home()
-    targets = [
-        base_home / ".agents" / "skills" / SKILL_NAME,
+    return [base_home / ".agents" / "skills" / SKILL_NAME]
+
+
+def _legacy_global_skill_targets(home: Path | None = None) -> list[Path]:
+    """Old per-agent copies that this project may have created before the .agents-only policy."""
+    base_home = Path(home).expanduser() if home is not None else Path.home()
+    return [
         base_home / ".gemini" / "config" / "skills" / SKILL_NAME,
+        base_home / ".claude" / "skills" / SKILL_NAME,
+        base_home / ".codex" / "skills" / SKILL_NAME,
     ]
-    if include_claude:
-        targets.append(base_home / ".claude" / "skills" / SKILL_NAME)
-    if include_codex:
-        targets.append(base_home / ".codex" / "skills" / SKILL_NAME)
-    return targets
 
 
 def _is_junction(path: Path) -> bool:
@@ -174,16 +174,12 @@ def _safe_remove_target(dest: Path) -> None:
 def install_global_skill(
     home: Path | None = None,
     *,
-    include_claude: bool = False,
-    include_codex: bool = False,
     custom_skill_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Install the bundled `literature-retrieval` skill into user-level global directories."""
+    """Install the bundled `literature-retrieval` skill into the single `.agents` target."""
     src_dir = locate_bundled_skill_dir()
     targets = default_global_skill_targets(
         home=home,
-        include_claude=include_claude,
-        include_codex=include_codex,
         custom_skill_dir=custom_skill_dir,
     )
 
@@ -220,10 +216,18 @@ def install_global_skill(
             entry["backup"] = str(backup)
         installed.append(entry)
 
+    # Remove old managed per-agent copies so there is no duplicate Skill.
+    legacy_removed: list[str] = []
+    for legacy in _legacy_global_skill_targets(home):
+        if _path_exists_any(legacy) and _is_managed_install(legacy):
+            _safe_remove_target(legacy)
+            legacy_removed.append(str(legacy))
+
     return {
         "skill": SKILL_NAME,
         "source_dir": str(src_dir),
         "targets": installed,
+        "legacy_removed": legacy_removed,
     }
 
 
@@ -240,10 +244,9 @@ def uninstall_global_skill(
 
     targets = default_global_skill_targets(
         home=home,
-        include_claude=True,
-        include_codex=True,
         custom_skill_dir=custom_skill_dir,
     )
+    targets += _legacy_global_skill_targets(home)
     removed: list[str] = []
     skipped: list[str] = []
     for dest in targets:
@@ -343,8 +346,7 @@ async def run_doctor(config: AppConfig, *, home: Path | None = None) -> dict[str
 
     skill_targets = default_global_skill_targets(
         home=home,
-        include_claude=True,
-        include_codex=True,
+        custom_skill_dir=None,
     )
     skill_status = [
         {

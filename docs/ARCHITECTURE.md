@@ -9,17 +9,17 @@
 
 ## 1. 定位与输入契约
 
-`scu-lit` 只做一件事：**使用四川大学机构身份，通过 WebVPN/CARSI 获取用户有权访问的文献内容**。
+`scu-lit` 只做一件事：**获取用户有权访问的已确定文献内容**；出版商通道使用四川大学 WebVPN/CARSI，arXiv 标识符使用 arXiv 规范页面/PDF。
 
 它不负责“发现文献”，也不判断 OA/非 OA。调用方（用户或 Agent）先自行决定要哪篇文献，然后把请求交给 `litget`：
 
 - DOI：`10.1016/j.phrs.2025.xxxxxx`
 - PMID / PMCID
-- arXiv ID
+- arXiv ID（唯一不使用 SCU 登录的输入类型，走 arXiv 规范记录）
 - Elsevier PII
 - 出版商文章 URL
 
-`litget` 的职责是：解析元数据 → 选择 SCU 通道 → 确保登录 → 打开页面 → 获取 PDF / 正文 / 图表 / 补充材料。
+`litget` 的职责是：解析元数据 → 选择通道 → 确保所需登录 → 打开页面 → 获取 PDF / 正文 / 图表 / 补充材料。
 
 调用方负责文献发现与检索；`litget` 从已确定的标识符或 URL 开始工作。
 
@@ -53,18 +53,20 @@
 [identifiers] 归一化
         │
         ▼
-[metadata] 公开元数据 API（Crossref / OpenAlex / Europe PMC）
+[metadata] 公开元数据 API（Crossref / OpenAlex / Europe PMC / arXiv）
   只取标题、DOI、PII、出版商、URL，不取全文
         │
         ▼
-[webvpn] 选择 SCU 通道
+[webvpn] 路由
+  ├─ arXiv：规范页面/PDF，直连，不需要 SCU 登录
   ├─ WebVPN 白名单：域名转写 / Elsevier PII 路由
   └─ CARSI：出版商机构登录 / 首次人工绑定
         │
         ▼
-[auth] 确保会话
+[auth] 仅出版商通道
   有效 Cookie → 复用
-  否则静默 SSO → 保存的账号密码 → OCR 登录
+  交互式终端否则 SSO → 账号密码 → OCR 登录
+  非交互无效会话 → login_required（提示 litget init）
         │
         ▼
 [browser] CloakBrowser 0.6.5
@@ -78,7 +80,7 @@
 输出目录 + JSON 结果
 ```
 
-**没有 OA 分支。** 所有全文获取都走 SCU 通道；公开元数据 API 只用于解析和定位。
+**没有 OA 分支。** 出版商全文走 SCU 通道，arXiv 走规范预印本页面/PDF；公开元数据 API 只用于解析和定位。
 
 ---
 
@@ -269,6 +271,13 @@ https://https-{escaped_host}-443.webvpn.scu.edu.cn/{path}
 - `litget open <id> --carsi` 打开可见浏览器，用户完成选择；
 - Cookie 持久化到 `storage_state.json`。
 
+### 9.3 arXiv
+
+- arXiv ID 使用 arXiv API 解析元数据；
+- 落地页固定为 `https://arxiv.org/abs/{id}`，PDF 为 `https://arxiv.org/pdf/{id}`；
+- `scu_channel=arxiv`，`recommended_tier=arxiv_direct`，不需要 SCU 登录；
+- 不把 arXiv 的 OpenAlex 会议/出版商落地页当作目标。
+
 ---
 
 ## 10. CLI 与错误码
@@ -302,20 +311,20 @@ https://https-{escaped_host}-443.webvpn.scu.edu.cn/{path}
 
 ## 11. Skill 契约
 
-Skill 只描述 `litget` 的安装后使用：
+Skill 只描述 `litget` 的命令调用：
 
-- 适用场景：已有 DOI/PMID/PMCID/arXiv/PII/URL，需要 SCU 机构通道；
+- 适用场景：已有 DOI/PMID/PMCID/arXiv/PII/URL；
 - 流程：`info` → `pdf`/`text`/`assets`；
-- 认证：首次 `litget init`；冷启动自动 OCR；失败提示人工；
-- 错误码与降级：`scu_auth_required`、`human_verification_required`、`browser_unavailable`；
-- 不负责安装公共检索工具，不提供检索/发现流程；
-- 只描述当前架构允许的命令与降级路径。
+- 只写命令、参数与输出读取方式；
+- 登录、验证码、挑战、配置、OA 判断等内部细节不写入 Skill；
+- 未登录时由 CLI 返回提示，Skill 让用户运行 `litget init` 后重试；
+- 不负责安装公共检索工具，不提供检索/发现流程。
 
 Skill 安装路径：
 
-- `~/.agents/skills/literature-retrieval/`
-- `~/.gemini/config/skills/literature-retrieval/`
-- 可选 `~/.claude/skills/`、`~/.codex/skills/`
+- `~/.agents/skills/literature-retrieval/`（唯一默认目标）
+- `--skill-dir` 可覆盖为用户指定目录
+- 旧版本写入的 `~/.gemini` / `~/.claude` / `~/.codex` 受管副本在安装时清理，不再新增
 
 只替换带 `.scu-lit-install.json` 标记的副本；无标记目录先备份，不删除。
 

@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from scu_lit import browser_auth, environment
-from scu_lit.config import AppConfig
+from scu_lit import browser_auth, environment, session_store
+from scu_lit.config import AppConfig, mask_username
 from scu_lit.errors import (
     BrowserUnavailableError,
     HumanVerificationRequiredError,
@@ -35,9 +35,17 @@ def test_config_paths_and_public_dict(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path, username="2024001", password="secret", credential_source="config")
     public = cfg.public_dict()
     assert "secret" not in str(public)
-    assert public["account"]["username"] == "2024001"
+    assert public["account"]["username"] == "20***01"
+    assert "2024001" not in str(public)
     assert cfg.config_path == tmp_path / "config" / "config.json"
     assert cfg.browser_cache_dir == tmp_path / "data" / "browser" / "cloakbrowser"
+
+
+def test_mask_username() -> None:
+    assert mask_username("2026224035056") == "2026****5056"
+    assert mask_username("2024001") == "20***01"
+    assert mask_username("") == ""
+    assert "2026224035056" not in mask_username("2026224035056")
 
 
 def test_has_gui_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -57,6 +65,35 @@ def test_linux_library_hints_are_nonempty_on_linux(monkeypatch: pytest.MonkeyPat
 def test_install_hints_include_cloakbrowser() -> None:
     hints = environment.install_hints()
     assert any("cloakbrowser install" in h for h in hints)
+
+
+async def test_check_webvpn_session_uses_short_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _cfg(tmp_path)
+    cfg.ensure_data_dir()
+    cfg.storage_state_path.write_text('{"cookies": []}', encoding="utf-8")
+    calls = 0
+
+    class _Client:
+        async def __aenter__(self) -> object:
+            return self
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    def _factory(*args: object, **kwargs: object) -> _Client:
+        nonlocal calls
+        calls += 1
+        return _Client()
+
+    monkeypatch.setattr(session_store, "session_client", _factory)
+    monkeypatch.setattr(session_store, "webvpn_session_alive", AsyncMock(return_value=False))
+
+    assert await session_store.check_webvpn_session(cfg) is False
+    assert await session_store.check_webvpn_session(cfg) is False
+    assert calls == 1
+    assert cfg.session_check_path.is_file()
 
 
 async def test_detect_challenge_gate_none_for_normal_page() -> None:

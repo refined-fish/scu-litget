@@ -1,7 +1,5 @@
 param(
     [switch]$Login,
-    [switch]$Claude,
-    [switch]$Codex,
     [ValidateSet("install", "skip")]
     [string]$Browser = "install",
     [switch]$SkipInit,
@@ -51,8 +49,6 @@ if (-not $litgetBin) {
 
 $setupArgs = @("setup", "--browser", $Browser)
 if ($SkipInit) { $setupArgs += "--no-init" }
-if ($Claude) { $setupArgs += "--claude" }
-if ($Codex) { $setupArgs += "--codex" }
 if ($Login) { $setupArgs += "--login" }
 
 Write-Host "[3/4] 正在安装 Skill、CloakBrowser 内核并进入初始化..." -ForegroundColor Cyan

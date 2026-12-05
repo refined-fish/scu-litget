@@ -22,7 +22,7 @@ from typing import Any, Awaitable, Callable, TypeVar
 
 from filelock import FileLock, Timeout
 
-from .config import AppConfig
+from .config import AppConfig, mask_username
 from .environment import is_interactive
 from .errors import ScuAuthRequiredError
 from .session_store import check_webvpn_session, load_site_list_cache
@@ -45,6 +45,8 @@ def auth_hint(config: AppConfig, reason: str = "") -> str:
             "未找到可用的账号密码。请运行 `litget init` 完成初始化，"
             "或设置环境变量 LITGET_SCU_USERNAME / LITGET_SCU_PASSWORD。"
         )
+    if reason == "login_required":
+        return "当前没有有效登录会话。请运行 `litget init` 完成一次登录，然后重试原命令。"
     if reason == "invalid_credentials":
         return "已保存的账号或密码被拒绝。请运行 `litget init --force` 重新输入，或修改 config.json。"
     if reason == "credentials_rejected_recently":
@@ -164,7 +166,7 @@ def auth_save_credentials(username: str, password: str, *, config: AppConfig | N
     saved = cfg.save_credentials(username, password)
     payload: dict[str, Any] = {
         "saved": saved,
-        "username": username,
+        "username": mask_username(username),
         "config_path": str(cfg.config_path),
     }
     if not saved:
@@ -260,6 +262,14 @@ async def ensure_scu_session(
             return {"authenticated": True, "auto_logged_in": False, "renewed": True}
         raise ScuAuthRequiredError("SCU institutional session is missing or expired.", reason="auto_login_disabled")
 
+    # An Agent/non-interactive call must fail fast with a single next step instead of trying
+    # password/OCR/2FA/SSO flows that need a human.
+    if not is_interactive():
+        raise ScuAuthRequiredError(
+            "SCU session is missing or expired; run `litget init` first.",
+            reason="login_required",
+        )
+
     res = await auth_login(
         config,
         skip_if_authenticated=True,
@@ -275,14 +285,17 @@ async def run_with_scu_auth_retry(
     *,
     headed: bool = False,
     auto_login: bool | None = None,
+    requires_scu_auth: bool = True,
 ) -> T:
     """Run an institutional operation, re-authenticating once if the session expires mid-flight."""
+    if not requires_scu_auth:
+        return await operation()
     prep = await ensure_scu_session(config, headed=headed, auto_login=auto_login)
     try:
         return await operation()
     except ScuAuthRequiredError:
         allow_auto = config.auto_login if auto_login is None else auto_login
-        if not allow_auto or prep.get("auto_logged_in"):
+        if not allow_auto or prep.get("auto_logged_in") or not is_interactive():
             raise
         await auth_login(
             config,
@@ -296,7 +309,7 @@ def auth_logout(config: AppConfig, *, forget: bool = False) -> dict[str, Any]:
     """Clear the local SCU session; with `forget=True` also delete saved credentials."""
     removed: list[str] = []
     with FileLock(str(config.storage_lock_path), timeout=10):
-        for p in (config.storage_state_path, config.site_list_cache_path, config.acl_cache_path):
+        for p in (config.storage_state_path, config.site_list_cache_path, config.acl_cache_path, config.session_check_path):
             if p.is_file():
                 p.unlink()
                 removed.append(str(p))

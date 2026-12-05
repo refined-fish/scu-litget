@@ -43,11 +43,13 @@
   ├─ WebVPN 会话有效 → 复用
   └─ 无效
       ├─ 静默 SSO 续期（IdP 登录态仍有效）
-      └─ 使用 config.json 的账号密码
+      └─ 交互式终端：使用 config.json 的账号密码
           ├─ 获取 IDaaS 验证码
           ├─ ddddocr 本地识别 → 提交
           └─ 失败 → 交互式终端人工输入；无 TTY 返回错误
 ```
+
+非交互式 Agent 调用在会话无效时不执行密码/OCR/2FA 流程，直接返回 `login_required`，提示用户先运行 `litget init`。
 
 登录成功后：
 
@@ -81,7 +83,8 @@
 
 | 场景 | 原因码 | 处理 |
 | :--- | :--- | :--- |
-| 需要登录 | `scu_auth_required` | 运行 `litget auth login` 或更新配置 |
+| 需要登录 | `scu_auth_required` | 运行 `litget init` 或 `litget auth login` |
+| 非交互未登录 | `login_required` | 直接提示用户运行 `litget init` |
 | 验证码 | `captcha_required` | 终端人工输入，或检查 OCR 安装 |
 | 密码错误 | `invalid_credentials` | 更新配置；进入冷却避免锁号 |
 | 账号锁定 | `account_locked` | 用户前往 id.scu.edu.cn |

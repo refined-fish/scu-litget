@@ -1,6 +1,6 @@
 # scu-lit / litget
 
-`litget` 是一个面向 AI Agent 与本地工作流的命令行工具：**使用四川大学机构身份，通过 WebVPN / CARSI 获取文献的 PDF、正文、图表和补充材料**。
+`litget` 是一个面向 AI Agent 与本地工作流的命令行工具：根据已确定的 DOI、PMID、PMCID、arXiv ID、Elsevier PII 或出版商 URL，获取文献的 PDF、正文、图表和补充材料。出版商内容通过四川大学 WebVPN / CARSI 获取；arXiv 使用其规范页面/PDF。
 
 调用方先确定要哪篇文献，然后把 DOI、PMID、PMCID、arXiv ID、Elsevier PII 或出版商 URL 交给 `litget`。它不负责关键词检索或文献发现。
 
@@ -99,7 +99,8 @@ litget doctor --compact
 
 ## 登录与挑战处理
 
-- 冷启动顺序：复用有效会话 → 静默 SSO 续期 → 配置中的账号密码 → OCR 验证码登录。
+- 交互式终端冷启动：复用有效会话 → 静默 SSO 续期 → 配置中的账号密码 → OCR 验证码登录。
+- Agent/非交互调用无有效会话时直接返回 `login_required`，提示先运行 `litget init`，不执行密码/OCR 流程。
 - OCR 使用本地 `ddddocr`，不联网；失败回退人工。
 - 挑战页固定使用 **CloakBrowser 0.6.5**（免 license 的旧内核）打开；Playwright 1.62 作为 API/执行层。
 - CloakBrowser 内核安装在私有缓存，不覆盖系统 Chrome/Edge，也不会自动升级到 0.7+。

@@ -43,6 +43,20 @@ class ConfigError(ValueError):
     """The config file is malformed or cannot be written."""
 
 
+def mask_username(username: str) -> str:
+    """Mask a SCU account for JSON/log output, e.g. 2026****5056."""
+    value = (username or "").strip()
+    if not value:
+        return ""
+    if len(value) >= 8:
+        return f"{value[:4]}****{value[-4:]}"
+    if len(value) >= 5:
+        return f"{value[:2]}***{value[-2:]}"
+    if len(value) >= 3:
+        return f"{value[0]}{'*' * (len(value) - 2)}{value[-1]}"
+    return "*" * len(value)
+
+
 @dataclass(slots=True)
 class Credentials:
     username: str
@@ -204,6 +218,10 @@ class AppConfig:
         return self.data_dir / "site_list_cache.json"
 
     @property
+    def session_check_path(self) -> Path:
+        return self.data_dir / "session_check.json"
+
+    @property
     def acl_cache_path(self) -> Path:
         return self.data_dir / "acl_cache.json"
 
@@ -354,7 +372,7 @@ class AppConfig:
         return {
             "saved": bool(self.username and self.password),
             "source": self.credential_source if self.username and self.password else None,
-            "username": self.username if self.username and self.password else None,
+            "username": mask_username(self.username) if self.username and self.password else None,
             "config_path": str(self.config_path),
             "config_error": self.config_error or None,
         }
@@ -365,7 +383,7 @@ class AppConfig:
             "config_path": str(self.config_path),
             "data_dir": str(self.data_dir),
             "account": {
-                "username": self.username or None,
+                "username": mask_username(self.username) if self.username else None,
                 "saved": bool(self.username and self.password),
                 "source": self.credential_source if self.username and self.password else None,
             },

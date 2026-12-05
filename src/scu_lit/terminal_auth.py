@@ -38,6 +38,7 @@ from .config import (
     WEBVPN_CAS_EXTERNAL_ID,
     AppConfig,
     Credentials,
+    mask_username,
 )
 from .errors import ScuAuthRequiredError
 from .session_store import (
@@ -310,7 +311,7 @@ async def http_sso_renew(config: AppConfig) -> bool:
     if not config.storage_state_path.is_file():
         return False
     try:
-        async with session_client(config, timeout=min(config.http_timeout, 15.0)) as client:
+        async with session_client(config, timeout=min(config.http_timeout, 3.0)) as client:
             external_id, callback_url, login_url = await _start_cas(client)
             resp = await client.get(login_url)
             ticket = _ticket_from(resp.url, callback_url)
@@ -386,10 +387,10 @@ async def terminal_login(
         )
         if interactive and resolved.source in ("env", "config"):
             _say(
-                f"\n[litget] 使用已保存的账号 {resolved.username}（来源：{resolved.source}）登录四川大学统一身份认证。"
+                f"\n[litget] 使用已保存的账号 {mask_username(resolved.username)}（来源：{resolved.source}）登录四川大学统一身份认证。"
             )
         elif interactive and resolved.source == "provided":
-            _say(f"\n[litget] 使用提供的账号 {resolved.username} 登录四川大学统一身份认证。")
+            _say(f"\n[litget] 使用提供的账号 {mask_username(resolved.username)} 登录四川大学统一身份认证。")
 
         password_was_provided = password is not None
         saved_now = False

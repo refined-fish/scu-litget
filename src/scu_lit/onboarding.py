@@ -15,7 +15,7 @@ from typing import Any
 
 from . import __version__
 from .auth import auth_login
-from .config import AppConfig, ConfigError, saved_username
+from .config import AppConfig, ConfigError, mask_username, saved_username
 from .environment import is_interactive
 from .errors import ScuAuthRequiredError
 
@@ -189,7 +189,7 @@ async def run_onboarding(
         return {"status": "save_failed", **onboarding_status(config), "error": "config_write_failed"}
 
     mark_completed(config, reason="onboarding")
-    _say(f"[litget] 已保存账号 {username} 到 {config.config_path}。")
+    _say(f"[litget] 已保存账号 {mask_username(username)} 到 {config.config_path}。")
 
     login_result: dict[str, Any] | None = None
     if login_now and is_interactive():

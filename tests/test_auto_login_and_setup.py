@@ -39,6 +39,7 @@ async def test_run_with_scu_auth_retry_auto_logins_when_missing_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _make_test_config(tmp_path, auto_login=True)
+    monkeypatch.setattr(auth, "is_interactive", lambda: True)
     monkeypatch.setattr(auth, "check_webvpn_session", AsyncMock(return_value=False))
     monkeypatch.setattr(auth, "http_sso_renew", AsyncMock(return_value=False))
     mock_login = AsyncMock(return_value={"authenticated": True})
@@ -58,6 +59,27 @@ async def test_run_with_scu_auth_retry_auto_logins_when_missing_session(
     assert mock_login.await_args.kwargs["skip_if_authenticated"] is True
 
 
+async def test_run_with_scu_auth_retry_noninteractive_requires_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_test_config(tmp_path, auto_login=True)
+    monkeypatch.setattr(auth, "is_interactive", lambda: False)
+    monkeypatch.setattr(auth, "check_webvpn_session", AsyncMock(return_value=False))
+    sso = AsyncMock(return_value=False)
+    monkeypatch.setattr(auth, "http_sso_renew", sso)
+    mock_login = AsyncMock(return_value={"authenticated": True})
+    monkeypatch.setattr(auth, "auth_login", mock_login)
+
+    async def op() -> str:
+        return "should-not-run"
+
+    with pytest.raises(ScuAuthRequiredError) as exc:
+        await run_with_scu_auth_retry(op, cfg, headed=False, auto_login=True)
+    assert exc.value.reason == "login_required"
+    mock_login.assert_not_awaited()
+    sso.assert_not_awaited()
+
+
 async def test_run_with_scu_auth_retry_recovers_midflight_expiry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -65,6 +87,7 @@ async def test_run_with_scu_auth_retry_recovers_midflight_expiry(
     cfg.ensure_data_dir()
     cfg.storage_state_path.write_text('{"cookies": []}', encoding="utf-8")
 
+    monkeypatch.setattr(auth, "is_interactive", lambda: True)
     monkeypatch.setattr(auth, "check_webvpn_session", AsyncMock(return_value=True))
     mock_login = AsyncMock(return_value={"authenticated": True})
     monkeypatch.setattr(auth, "auth_login", mock_login)
@@ -107,6 +130,7 @@ async def test_run_with_scu_auth_retry_avoids_repeat_login_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _make_test_config(tmp_path, auto_login=True)
+    monkeypatch.setattr(auth, "is_interactive", lambda: True)
     monkeypatch.setattr(auth, "check_webvpn_session", AsyncMock(return_value=False))
     monkeypatch.setattr(auth, "http_sso_renew", AsyncMock(return_value=False))
     mock_login = AsyncMock(return_value={"authenticated": True})
@@ -130,34 +154,25 @@ def test_install_and_uninstall_global_skill(tmp_path: Path) -> None:
     stale_dir.mkdir(parents=True)
     (stale_dir / "stale.txt").write_text("old", encoding="utf-8")
 
-    res = install_global_skill(home=tmp_path, include_claude=True, include_codex=True)
+    res = install_global_skill(home=tmp_path)
     assert res["skill"] == SKILL_NAME
-    assert len(res["targets"]) == 4
+    assert len(res["targets"]) == 1
     first = next(t for t in res["targets"] if t["path"] == str(stale_dir))
     assert first["status"] == "installed_with_backup"
     assert Path(first["backup"], "stale.txt").read_text(encoding="utf-8") == "old"
 
-    for rel in (
-        ".agents/skills",
-        ".gemini/config/skills",
-        ".claude/skills",
-        ".codex/skills",
-    ):
-        skill_dir = tmp_path / rel / SKILL_NAME
-        assert (skill_dir / "SKILL.md").is_file()
-        assert (skill_dir / "references" / "cli-and-publishers.md").is_file()
-        assert (skill_dir / ".scu-lit-install.json").is_file()
+    skill_dir = tmp_path / ".agents" / "skills" / SKILL_NAME
+    assert (skill_dir / "SKILL.md").is_file()
+    assert (skill_dir / "references" / "cli-and-publishers.md").is_file()
+    assert (skill_dir / ".scu-lit-install.json").is_file()
+    assert not (tmp_path / ".gemini" / "config" / "skills" / SKILL_NAME).exists()
+    assert not (tmp_path / ".claude" / "skills" / SKILL_NAME).exists()
+    assert not (tmp_path / ".codex" / "skills" / SKILL_NAME).exists()
 
     removed_res = uninstall_global_skill(home=tmp_path)
-    assert len(removed_res["removed"]) == 4
+    assert len(removed_res["removed"]) == 1
     assert removed_res["skipped"] == []
-    for rel in (
-        ".agents/skills",
-        ".gemini/config/skills",
-        ".claude/skills",
-        ".codex/skills",
-    ):
-        assert not (tmp_path / rel / SKILL_NAME).exists()
+    assert not skill_dir.exists()
 
     # A user-authored directory without our marker is never removed by uninstall.
     user_dir = tmp_path / ".agents" / "skills" / SKILL_NAME
@@ -171,11 +186,9 @@ def test_install_and_uninstall_global_skill(tmp_path: Path) -> None:
 def test_cli_parser_supports_new_commands_and_flags() -> None:
     parser = build_parser()
 
-    args_setup = parser.parse_args(["setup", "--login", "--claude", "--codex", "--compact"])
+    args_setup = parser.parse_args(["setup", "--login", "--compact"])
     assert args_setup.command == "setup"
     assert args_setup.login is True
-    assert args_setup.claude is True
-    assert args_setup.codex is True
     assert args_setup.compact is True
 
     args_pdf = parser.parse_args(["pdf", "10.1038/s41586-020-2649-2", "--no-auto-login"])

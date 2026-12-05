@@ -312,9 +312,7 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         follow_tasks: list[Any] = [
             _query_ncbi_idconv(client, idconv_target) if idconv_target else asyncio.sleep(0),
             _query_crossref(client, meta.doi) if meta.doi else asyncio.sleep(0),
-            _query_arxiv_api(client, meta.arxiv_id)
-            if meta.arxiv_id and (not meta.title or not meta.abstract)
-            else asyncio.sleep(0),
+            _query_arxiv_api(client, meta.arxiv_id) if meta.arxiv_id else asyncio.sleep(0),
         ]
         idconv_res, cr_res, arxiv_res = await asyncio.gather(*follow_tasks)
 
@@ -356,14 +354,23 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
 
         if isinstance(arxiv_res, dict):
             meta.sources.append("arxiv")
-            if not meta.title:
-                meta.title = arxiv_res.get("title", "")
-            if not meta.abstract:
-                meta.abstract = arxiv_res.get("abstract", "")
-            if not meta.year:
-                meta.year = arxiv_res.get("year")
-            if not meta.authors:
-                meta.authors = arxiv_res.get("authors", [])
+            # For an arXiv identifier, prefer the canonical arXiv record over OpenAlex's
+            # proceedings/metadata landing page.
+            if parsed.kind == "arxiv":
+                meta.title = arxiv_res.get("title") or meta.title
+                meta.abstract = arxiv_res.get("abstract") or meta.abstract
+                meta.year = arxiv_res.get("year") or meta.year
+                meta.authors = arxiv_res.get("authors") or meta.authors
+                meta.journal = "arXiv"
+            else:
+                if not meta.title:
+                    meta.title = arxiv_res.get("title", "")
+                if not meta.abstract:
+                    meta.abstract = arxiv_res.get("abstract", "")
+                if not meta.year:
+                    meta.year = arxiv_res.get("year")
+                if not meta.authors:
+                    meta.authors = arxiv_res.get("authors", [])
             if not meta.doi and arxiv_res.get("doi"):
                 meta.doi = arxiv_res["doi"]
 
@@ -388,6 +395,8 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
             chosen_landing = deduped_primary[0]
         if not chosen_landing and meta.doi:
             chosen_landing = f"https://doi.org/{meta.doi}"
+        if parsed.kind == "arxiv" and parsed.arxiv_id:
+            chosen_landing = f"https://arxiv.org/abs/{parsed.arxiv_id}"
 
         meta.landing_url = chosen_landing
         if chosen_landing:
@@ -410,7 +419,12 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         f"https://www.sciencedirect.com/science/article/pii/{meta.pii}" if meta.pii else meta.landing_url
     )
 
-    if probe_domain and probe_domain not in ("doi.org", "dx.doi.org"):
+    if parsed.kind == "arxiv" and meta.arxiv_id:
+        scu_channel = "arxiv"
+        webvpn_supported = None
+        carsi_target_url = None
+        notes.append("arXiv canonical record; use the arXiv landing page/PDF directly.")
+    elif probe_domain and probe_domain not in ("doi.org", "dx.doi.org"):
         webvpn_supported = await probe_webvpn_acl(
             probe_domain,
             cache_path=config.acl_cache_path,
@@ -428,7 +442,15 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         scu_channel = "carsi"
         carsi_target_url = CARSI_DS_URL
 
-    recommended_tier = "scu_webvpn" if scu_channel == "webvpn" else "scu_carsi" if scu_channel == "carsi" else "manual_assist"
+    recommended_tier = (
+        "arxiv_direct"
+        if scu_channel == "arxiv"
+        else "scu_webvpn"
+        if scu_channel == "webvpn"
+        else "scu_carsi"
+        if scu_channel == "carsi"
+        else "manual_assist"
+    )
     plan = AccessPlan(
         recommended_tier=recommended_tier,
         scu_channel=scu_channel,

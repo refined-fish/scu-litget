@@ -167,13 +167,15 @@ async def probe_assets(
 
     async def _probe_via_institution() -> list[AssetItem]:
         page_url, html_text = await fetch_institutional_html(meta, plan, config, headed=headed)
-        return _extract_dom_assets(page_url, html_text, f"scu_{plan.scu_channel}_html")
+        source = "arxiv_html" if plan.scu_channel == "arxiv" else f"scu_{plan.scu_channel}_html"
+        return _extract_dom_assets(page_url, html_text, source)
 
     return await run_with_scu_auth_retry(
         _probe_via_institution,
         config,
         headed=headed,
         auto_login=auto_login,
+        requires_scu_auth=plan.scu_channel != "arxiv",
     )
 
 
@@ -283,7 +285,13 @@ async def download_assets(
                         last_err = str(exc)
                     failed.append({"name": item.name, "url": item.url, "reason": last_err})
 
-        await run_with_scu_auth_retry(_download_via_browser, config, headed=headed, auto_login=auto_login)
+        await run_with_scu_auth_retry(
+            _download_via_browser,
+            config,
+            headed=headed,
+            auto_login=auto_login,
+            requires_scu_auth=plan.scu_channel != "arxiv",
+        )
 
     # If web assets failed or none existed, and we have a local PDF, offer PDF embedded image extraction
     pdf_images: list[dict[str, Any]] = []

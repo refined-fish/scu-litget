@@ -46,8 +46,8 @@ class PaperMetadata:
 
 @dataclass(slots=True)
 class AccessPlan:
-    recommended_tier: str  # scu_webvpn | scu_carsi | manual_assist
-    scu_channel: str  # webvpn | carsi | unknown
+    recommended_tier: str  # arxiv_direct | scu_webvpn | scu_carsi | manual_assist
+    scu_channel: str  # arxiv | webvpn | carsi | unknown
     webvpn_supported: bool | None = None
     webvpn_target_url: str | None = None
     carsi_target_url: str | None = None

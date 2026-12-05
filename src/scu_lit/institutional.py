@@ -61,7 +61,12 @@ def _upgrade_http_if_known(url: str) -> str:
 
 
 def build_institutional_target_url(meta: PaperMetadata, plan: AccessPlan) -> str:
-    """Determine the best target URL for institutional retrieval (WebVPN first, then original/CARSI)."""
+    """Determine the best target URL for retrieval (arXiv, WebVPN, then original/CARSI)."""
+    if plan.scu_channel == "arxiv":
+        if meta.arxiv_id:
+            return f"https://arxiv.org/abs/{meta.arxiv_id}"
+        if meta.landing_url:
+            return meta.landing_url
     if meta.doi and meta.doi.lower().startswith(("10.1038/", "10.1007/")) and plan.scu_channel == "webvpn":
         return to_webvpn_url(f"https://link.springer.com/article/{meta.doi}")
     if plan.scu_channel == "webvpn" and plan.webvpn_target_url:
@@ -181,6 +186,10 @@ def _unique_http(urls: list[str]) -> list[str]:
     return unique
 
 
+def _source_name(channel: str, suffix: str) -> str:
+    return f"arxiv_{suffix}" if channel == "arxiv" else f"scu_{channel}_{suffix}"
+
+
 def _pdf_result(dest_path: Path, data: bytes, url: str, source: str, pages: int) -> dict[str, Any]:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     dest_path.write_bytes(data)
@@ -289,7 +298,7 @@ async def _browser_fetch_pdf(
 
     def _from_capture(tag: str) -> dict[str, Any]:
         src_url, data = captured[-1]
-        return _pdf_result(dest_path, data, src_url, f"scu_{channel}_{tag}", validate_pdf_bytes(data)[1])
+        return _pdf_result(dest_path, data, src_url, _source_name(channel, tag), validate_pdf_bytes(data)[1])
 
     async with open_browser_context(config, headed=headed) as (context, page):
         page.on("response", _on_response)
@@ -313,12 +322,12 @@ async def _browser_fetch_pdf(
                     data = await api_resp.body()
                     ok, pages, _ = validate_pdf_bytes(data)
                     if ok:
-                        return _pdf_result(dest_path, data, api_resp.url, f"scu_{channel}_request", pages)
+                        return _pdf_result(dest_path, data, api_resp.url, _source_name(channel, "request"), pages)
             except Exception:
                 continue
 
         # 2. Click download triggers (handles signed redirect chains)
-        dl_res = await _find_and_click_pdf_button(page, dest_path, timeout_ms, f"scu_{channel}_download")
+        dl_res = await _find_and_click_pdf_button(page, dest_path, timeout_ms, _source_name(channel, "download"))
         if dl_res:
             return dl_res
 
@@ -336,7 +345,7 @@ async def _browser_fetch_pdf(
                         "url": dl.url,
                         "page_count": pages,
                         "size_bytes": dest_path.stat().st_size,
-                        "source": f"scu_{channel}_nav_download",
+                        "source": _source_name(channel, "nav_download"),
                     }
                 dest_path.unlink(missing_ok=True)
             except Exception:
@@ -467,7 +476,7 @@ async def fetch_institutional_text(
             full_md = "\n".join(md_lines).strip() + "\n"
             md_path.write_text(full_md, encoding="utf-8")
             return full_md, {
-                "source": f"scu_{plan.scu_channel}_html",
+                "source": _source_name(plan.scu_channel, "html"),
                 "url": final_page_url,
                 "outline": True,
                 "section_count": len(filtered),
@@ -483,7 +492,7 @@ async def fetch_institutional_text(
             returned_md = returned_md[:max_chars].rstrip() + "\n\n...[truncated]\n"
             truncated = True
         return returned_md, {
-            "source": f"scu_{plan.scu_channel}_html",
+            "source": _source_name(plan.scu_channel, "html"),
             "url": final_page_url,
             "outline": False,
             "section_count": len(filtered),
