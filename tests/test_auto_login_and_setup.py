@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from scu_lit import browser_auth
-from scu_lit.browser_auth import ScuAuthRequiredError, run_with_scu_auth_retry
+from scu_lit import auth, cli
+from scu_lit.auth import run_with_scu_auth_retry
 from scu_lit.cli import build_parser
 from scu_lit.config import AppConfig
+from scu_lit.errors import ScuAuthRequiredError
 from scu_lit.setup_env import (
     SKILL_NAME,
     install_global_skill,
@@ -20,20 +22,13 @@ from scu_lit.setup_env import (
 
 
 def _make_test_config(tmp_path: Path, *, auto_login: bool = True) -> AppConfig:
-    data_dir = tmp_path / "data"
     return AppConfig(
-        data_dir=data_dir,
-        browser_profile_dir=data_dir / "browser-profile",
-        storage_state_path=data_dir / "storage_state.json",
-        storage_lock_path=data_dir / "storage_state.json.lock",
-        login_lock_path=data_dir / "auth_login.lock",
-        site_list_cache_path=data_dir / "site_list_cache.json",
-        acl_cache_path=data_dir / "acl_cache.json",
+        config_dir=tmp_path / "config",
+        data_dir=tmp_path / "data",
         default_output_dir=tmp_path / "downloads",
         http_timeout=10.0,
         browser_timeout=15.0,
         login_timeout=30.0,
-        unpaywall_email="",
         openalex_api_key="",
         ncbi_api_key="",
         auto_login=auto_login,
@@ -44,9 +39,10 @@ async def test_run_with_scu_auth_retry_auto_logins_when_missing_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _make_test_config(tmp_path, auto_login=True)
-    monkeypatch.setattr(browser_auth, "_check_webvpn_session_via_httpx", AsyncMock(return_value=False))
+    monkeypatch.setattr(auth, "check_webvpn_session", AsyncMock(return_value=False))
+    monkeypatch.setattr(auth, "http_sso_renew", AsyncMock(return_value=False))
     mock_login = AsyncMock(return_value={"authenticated": True})
-    monkeypatch.setattr(browser_auth, "auth_login", mock_login)
+    monkeypatch.setattr(auth, "auth_login", mock_login)
 
     calls = 0
 
@@ -69,9 +65,9 @@ async def test_run_with_scu_auth_retry_recovers_midflight_expiry(
     cfg.ensure_data_dir()
     cfg.storage_state_path.write_text('{"cookies": []}', encoding="utf-8")
 
-    monkeypatch.setattr(browser_auth, "_check_webvpn_session_via_httpx", AsyncMock(return_value=True))
+    monkeypatch.setattr(auth, "check_webvpn_session", AsyncMock(return_value=True))
     mock_login = AsyncMock(return_value={"authenticated": True})
-    monkeypatch.setattr(browser_auth, "auth_login", mock_login)
+    monkeypatch.setattr(auth, "auth_login", mock_login)
 
     calls = 0
 
@@ -93,9 +89,10 @@ async def test_run_with_scu_auth_retry_respects_no_auto_login(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _make_test_config(tmp_path, auto_login=True)
-    monkeypatch.setattr(browser_auth, "_check_webvpn_session_via_httpx", AsyncMock(return_value=False))
+    monkeypatch.setattr(auth, "check_webvpn_session", AsyncMock(return_value=False))
+    monkeypatch.setattr(auth, "http_sso_renew", AsyncMock(return_value=False))
     mock_login = AsyncMock(return_value={"authenticated": True})
-    monkeypatch.setattr(browser_auth, "auth_login", mock_login)
+    monkeypatch.setattr(auth, "auth_login", mock_login)
 
     async def op() -> str:
         return "should-not-run"
@@ -110,9 +107,10 @@ async def test_run_with_scu_auth_retry_avoids_repeat_login_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _make_test_config(tmp_path, auto_login=True)
-    monkeypatch.setattr(browser_auth, "_check_webvpn_session_via_httpx", AsyncMock(return_value=False))
+    monkeypatch.setattr(auth, "check_webvpn_session", AsyncMock(return_value=False))
+    monkeypatch.setattr(auth, "http_sso_renew", AsyncMock(return_value=False))
     mock_login = AsyncMock(return_value={"authenticated": True})
-    monkeypatch.setattr(browser_auth, "auth_login", mock_login)
+    monkeypatch.setattr(auth, "auth_login", mock_login)
 
     async def failing_op() -> str:
         raise ScuAuthRequiredError("Still unauthenticated")
@@ -127,7 +125,7 @@ def test_install_and_uninstall_global_skill(tmp_path: Path) -> None:
     src = locate_bundled_skill_dir()
     assert (src / "SKILL.md").is_file()
 
-    # Pre-seed an older file to ensure clean replacement
+    # Pre-seed an unmanaged directory: it must be backed up, never destroyed.
     stale_dir = tmp_path / ".agents" / "skills" / SKILL_NAME
     stale_dir.mkdir(parents=True)
     (stale_dir / "stale.txt").write_text("old", encoding="utf-8")
@@ -135,6 +133,9 @@ def test_install_and_uninstall_global_skill(tmp_path: Path) -> None:
     res = install_global_skill(home=tmp_path, include_claude=True, include_codex=True)
     assert res["skill"] == SKILL_NAME
     assert len(res["targets"]) == 4
+    first = next(t for t in res["targets"] if t["path"] == str(stale_dir))
+    assert first["status"] == "installed_with_backup"
+    assert Path(first["backup"], "stale.txt").read_text(encoding="utf-8") == "old"
 
     for rel in (
         ".agents/skills",
@@ -145,11 +146,11 @@ def test_install_and_uninstall_global_skill(tmp_path: Path) -> None:
         skill_dir = tmp_path / rel / SKILL_NAME
         assert (skill_dir / "SKILL.md").is_file()
         assert (skill_dir / "references" / "cli-and-publishers.md").is_file()
-
-    assert not (stale_dir / "stale.txt").exists()
+        assert (skill_dir / ".scu-lit-install.json").is_file()
 
     removed_res = uninstall_global_skill(home=tmp_path)
     assert len(removed_res["removed"]) == 4
+    assert removed_res["skipped"] == []
     for rel in (
         ".agents/skills",
         ".gemini/config/skills",
@@ -157,6 +158,14 @@ def test_install_and_uninstall_global_skill(tmp_path: Path) -> None:
         ".codex/skills",
     ):
         assert not (tmp_path / rel / SKILL_NAME).exists()
+
+    # A user-authored directory without our marker is never removed by uninstall.
+    user_dir = tmp_path / ".agents" / "skills" / SKILL_NAME
+    user_dir.mkdir(parents=True)
+    (user_dir / "hand-written.md").write_text("keep", encoding="utf-8")
+    skipped_res = uninstall_global_skill(home=tmp_path)
+    assert str(user_dir) in skipped_res["skipped"]
+    assert (user_dir / "hand-written.md").is_file()
 
 
 def test_cli_parser_supports_new_commands_and_flags() -> None:
@@ -181,3 +190,32 @@ def test_cli_parser_supports_new_commands_and_flags() -> None:
     args_doc = parser.parse_args(["doctor", "--compact"])
     assert args_doc.command == "doctor"
     assert args_doc.compact is True
+
+    args_uninstall = parser.parse_args(["uninstall", "--purge", "--yes"])
+    assert args_uninstall.command == "uninstall"
+    assert args_uninstall.purge is True and args_uninstall.yes is True
+
+
+async def test_uninstall_default_keeps_credentials_and_purge_removes_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_test_config(tmp_path)
+    assert cfg.save_credentials("2024001", "pw")
+    cfg.ensure_data_dir()
+    cfg.browser_cache_dir.mkdir(parents=True, exist_ok=True)
+    cfg.browser_profile_dir.mkdir(parents=True, exist_ok=True)
+    cfg.storage_state_path.write_text('{"cookies": []}', encoding="utf-8")
+    monkeypatch.setattr(cli.AppConfig, "load", classmethod(lambda cls: cfg))
+    monkeypatch.setattr(cli, "uninstall_global_skill", lambda **kwargs: {"removed": []})
+
+    payload, code = await cli._cmd_uninstall(SimpleNamespace(purge=False, yes=True))
+    assert code == 0 and payload["ok"] is True
+    assert cfg.config_path.is_file()
+    assert cfg.credentials() is not None
+    assert not cfg.browser_cache_dir.exists()
+    assert cfg.browser_profile_dir.is_dir()
+
+    payload, code = await cli._cmd_uninstall(SimpleNamespace(purge=True, yes=True))
+    assert code == 0 and payload["ok"] is True
+    assert not cfg.config_path.exists()
+    assert not cfg.data_dir.exists()

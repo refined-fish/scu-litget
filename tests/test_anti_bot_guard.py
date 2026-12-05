@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scu_lit.browser_auth import classify_gate_signals
+from scu_lit.gates import classify_gate_signals
 
 
 def test_detects_cloudflare_turnstile_gate() -> None:

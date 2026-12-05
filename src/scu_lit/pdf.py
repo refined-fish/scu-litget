@@ -1,18 +1,13 @@
-"""Tier 1 open-access PDF download, strict %PDF- validation, and PDF-to-Markdown extraction."""
+"""Strict %PDF- validation and PDF-to-Markdown extraction."""
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup
-import httpx
 import pymupdf
 import pymupdf4llm
-
-from .config import DEFAULT_UA, AppConfig
 
 
 def validate_pdf_bytes(data: bytes) -> tuple[bool, int, str]:
@@ -43,82 +38,6 @@ def validate_pdf_file(path: Path) -> tuple[bool, int, str]:
         return validate_pdf_bytes(path.read_bytes())
     except OSError as exc:
         return False, 0, f"Read error: {exc}"
-
-
-def _extract_citation_pdf_url(html_text: str, base_url: str) -> str | None:
-    soup = BeautifulSoup(html_text, "lxml")
-    meta = soup.find("meta", attrs={"name": re.compile(r"^citation_pdf_url$", re.IGNORECASE)})
-    if meta and meta.get("content"):
-        return urljoin(base_url, str(meta["content"]).strip())
-    return None
-
-
-async def download_oa_pdf(
-    candidate_urls: list[str],
-    dest_path: Path,
-    config: AppConfig,
-) -> dict[str, Any] | None:
-    """Try downloading a valid open-access PDF from candidate URLs."""
-    if not candidate_urls:
-        return None
-
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    headers = {
-        "User-Agent": DEFAULT_UA,
-        "Accept": "application/pdf,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    }
-
-    attempts: list[dict[str, Any]] = []
-    async with httpx.AsyncClient(
-        timeout=config.http_timeout,
-        follow_redirects=True,
-        headers=headers,
-    ) as client:
-        for url in candidate_urls:
-            try:
-                resp = await client.get(url)
-                if resp.status_code != 200:
-                    attempts.append({"url": url, "status": resp.status_code, "reason": "non-200"})
-                    continue
-
-                content = resp.content
-                ok, pages, reason = validate_pdf_bytes(content)
-                final_url = str(resp.url)
-
-                # If landing HTML exposes citation_pdf_url, follow one hop
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                if not ok and ("html" in ctype or content.lstrip()[:20].lower().startswith((b"<html", b"<!doctype"))):
-                    cit_pdf = _extract_citation_pdf_url(resp.text, final_url)
-                    if cit_pdf and cit_pdf != final_url:
-                        r2 = await client.get(cit_pdf)
-                        if r2.status_code == 200:
-                            ok2, pages2, reason2 = validate_pdf_bytes(r2.content)
-                            if ok2:
-                                dest_path.write_bytes(r2.content)
-                                return {
-                                    "pdf_path": str(dest_path.resolve()),
-                                    "url": str(r2.url),
-                                    "page_count": pages2,
-                                    "size_bytes": len(r2.content),
-                                    "source": "oa_direct",
-                                }
-                            attempts.append({"url": cit_pdf, "status": r2.status_code, "reason": reason2})
-                            continue
-
-                if ok:
-                    dest_path.write_bytes(content)
-                    return {
-                        "pdf_path": str(dest_path.resolve()),
-                        "url": final_url,
-                        "page_count": pages,
-                        "size_bytes": len(content),
-                        "source": "oa_direct",
-                    }
-                attempts.append({"url": final_url, "status": resp.status_code, "reason": reason})
-            except httpx.HTTPError as exc:
-                attempts.append({"url": url, "status": None, "reason": str(exc)})
-
-    return None
 
 
 def _split_markdown_sections(full_md: str) -> list[tuple[str, str]]:

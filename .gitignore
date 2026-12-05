@@ -9,12 +9,17 @@ build/
 
 # Secrets & local runtime state
 .env
+config.json
 .tmp-antigravity/
 downloads/
 browser-profile/
 storage_state.json
 site_list_cache.json
 acl_cache.json
+
+# Local, human-only governance (must never be committed or uploaded)
+docs/PRINCIPLES.local.md
+docs/PRINCIPLES.local.sha256
 
 # OS / IDE
 .DS_Store

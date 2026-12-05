@@ -1,10 +1,19 @@
-"""Configuration, paths, timeouts, and environment loading for scu_lit."""
+"""Configuration, paths, and persisted account credentials for scu_lit.
+
+The target architecture uses a single JSON config file in the user config directory. It contains
+the SCU username/password (explicitly accepted risk), browser/network settings, and login options.
+Session cookies, browser profile, CloakBrowser kernel and logs live in a separate data directory.
+"""
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+import subprocess
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -19,42 +28,93 @@ WEBVPN_AUTH_START_URL = f"{WEBVPN_BASE}/api/access/auth/start"
 WEBVPN_AUTH_LIST_URL = f"{WEBVPN_BASE}/api/access/authentication/list"
 WEBVPN_NAV_CUSTOM_URL = f"{WEBVPN_BASE}/api/access/nav/custom"
 WEBVPN_NAV_SITES_URL = f"{WEBVPN_BASE}/api/access/nav/site-list"
+WEBVPN_AUTH_FINISH_URL = f"{WEBVPN_BASE}/api/access/auth/finish"
 WEBVPN_CAS_EXTERNAL_ID = "fNr3T4h3"
+WEBVPN_CAS_CALLBACK_URL = f"{WEBVPN_BASE}/callback/cas/{{external_id}}"
 
 SCU_ID_HOST = "id.scu.edu.cn"
+SCU_IDAAS_ENTERPRISE_ID = "scdx"
 CARSI_DS_URL = "https://ds.carsi.edu.cn/ds/index.html"
 
+CONFIG_VERSION = 1
 
-def _load_dotenv_file(path: Path) -> None:
-    if not path.is_file():
+
+class ConfigError(ValueError):
+    """The config file is malformed or cannot be written."""
+
+
+@dataclass(slots=True)
+class Credentials:
+    username: str
+    password: str
+    source: str  # config | env
+
+
+# --------------------------------------------------------------------------- paths
+
+
+def default_config_dir() -> Path:
+    custom = os.environ.get("LITGET_CONFIG_DIR", "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA", "").strip()
+        return Path(base) / "scu-lit" if base else Path.home() / "AppData" / "Roaming" / "scu-lit"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(xdg) / "scu-lit" if xdg else Path.home() / ".config" / "scu-lit"
+
+
+def default_data_dir() -> Path:
+    custom = os.environ.get("LITGET_DATA_DIR", "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA", "").strip()
+        return Path(base) / "scu-lit" if base else Path.home() / "AppData" / "Local" / "scu-lit"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    return Path(xdg) / "scu-lit" if xdg else Path.home() / ".local" / "share" / "scu-lit"
+
+
+def _secure_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+
+
+def _secure_file(path: Path) -> None:
+    if os.name != "nt":
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
         return
+    # Best-effort current-user ACL. The config may not be on NTFS; never fail the write because of it.
+    user = os.environ.get("USERNAME", "").strip()
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    if not user:
+        return
+    principal = f"{domain}\\{user}" if domain else user
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:F"],
+            check=False,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
-def load_dotenv() -> None:
-    """Load optional .env from CWD or package workspace root without overriding env."""
-    candidates = [
-        Path.cwd() / ".env",
-        Path(__file__).resolve().parents[2] / ".env",
-    ]
-    seen: set[Path] = set()
-    for path in candidates:
-        resolved = path.resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            _load_dotenv_file(resolved)
+def secure_data_file(path: Path) -> None:
+    """Apply the same restrictive permissions to session/cache files."""
+    _secure_file(path)
+
+
+def _env_str(name: str, default: str = "") -> str:
+    return os.environ.get(name, "").strip() or default
 
 
 def _env_float(name: str, default: float) -> float:
@@ -62,14 +122,21 @@ def _env_float(name: str, default: float) -> float:
     if not raw:
         return default
     try:
-        val = float(raw)
-        return val if val > 0 else default
+        value = float(raw)
+        return value if value > 0 else default
     except ValueError:
         return default
 
 
-def _env_str(name: str, default: str = "") -> str:
-    return os.environ.get(name, "").strip() or default
+def _env_nonneg_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+        return value if value >= 0 else default
+    except ValueError:
+        return default
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -83,62 +150,235 @@ def _env_bool(name: str, default: bool) -> bool:
     return default
 
 
+# --------------------------------------------------------------------------- config
+
+
 @dataclass(slots=True)
 class AppConfig:
-    data_dir: Path
-    browser_profile_dir: Path
-    storage_state_path: Path
-    storage_lock_path: Path
-    login_lock_path: Path
-    site_list_cache_path: Path
-    acl_cache_path: Path
-    default_output_dir: Path
-    http_timeout: float
-    browser_timeout: float
-    login_timeout: float
-    unpaywall_email: str
-    openalex_api_key: str
-    ncbi_api_key: str
+    config_dir: Path = field(default_factory=default_config_dir)
+    data_dir: Path = field(default_factory=default_data_dir)
+    default_output_dir: Path = field(default_factory=lambda: Path("./downloads"))
+    http_timeout: float = 25.0
+    browser_timeout: float = 45.0
+    login_timeout: float = 300.0
+    openalex_api_key: str = ""
+    ncbi_api_key: str = ""
     auto_login: bool = True
+    captcha_ocr: bool = True
+    auth_failure_cooldown: float = 300.0
+    browser_headless: bool = True
+    challenge_wait_sec: float = 30.0
+    username: str = ""
+    password: str = ""
+    credential_source: str = "none"
+    config_error: str = ""
+
+    # ---- derived paths
+
+    @property
+    def config_path(self) -> Path:
+        return self.config_dir / "config.json"
+
+    @property
+    def browser_profile_dir(self) -> Path:
+        return self.data_dir / "browser-profile"
+
+    @property
+    def browser_cache_dir(self) -> Path:
+        return self.data_dir / "browser" / "cloakbrowser"
+
+    @property
+    def storage_state_path(self) -> Path:
+        return self.data_dir / "storage_state.json"
+
+    @property
+    def storage_lock_path(self) -> Path:
+        return self.data_dir / "storage_state.json.lock"
+
+    @property
+    def login_lock_path(self) -> Path:
+        return self.data_dir / "auth_login.lock"
+
+    @property
+    def site_list_cache_path(self) -> Path:
+        return self.data_dir / "site_list_cache.json"
+
+    @property
+    def acl_cache_path(self) -> Path:
+        return self.data_dir / "acl_cache.json"
+
+    @property
+    def device_id_path(self) -> Path:
+        return self.data_dir / "device_id"
+
+    @property
+    def installation_path(self) -> Path:
+        return self.data_dir / "installation.json"
+
+    @property
+    def onboarding_path(self) -> Path:
+        return self.data_dir / "onboarding.json"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.data_dir / "logs"
+
+    # ---- load/save
 
     @classmethod
     def load(cls, output_dir_override: str | Path | None = None) -> AppConfig:
-        load_dotenv()
+        config_dir = default_config_dir()
+        data_dir = default_data_dir()
+        raw: dict[str, Any] = {}
+        error = ""
+        path = config_dir / "config.json"
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                raw = loaded if isinstance(loaded, dict) else {}
+            except (OSError, json.JSONDecodeError) as exc:
+                error = f"无法读取配置文件 {path}: {exc}"
+                raw = {}
 
-        custom_data = _env_str("LITGET_DATA_DIR")
-        if custom_data:
-            data_dir = Path(custom_data).expanduser()
+        browser = raw.get("browser") if isinstance(raw.get("browser"), dict) else {}
+        network = raw.get("network") if isinstance(raw.get("network"), dict) else {}
+        login = raw.get("login") if isinstance(raw.get("login"), dict) else {}
+        account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+
+        env_user = _env_str("LITGET_SCU_USERNAME")
+        env_pass = os.environ.get("LITGET_SCU_PASSWORD", "") if env_user else ""
+        if env_user and env_pass:
+            username, password, source = env_user, env_pass, "env"
         else:
-            local_app_data = _env_str("LOCALAPPDATA")
-            if local_app_data:
-                data_dir = Path(local_app_data) / "scu-lit"
-            else:
-                data_dir = Path.home() / ".local" / "share" / "scu-lit"
+            username = str(account.get("username") or "").strip()
+            password = str(account.get("password") or "")
+            source = "config" if username and password else "none"
 
-        if output_dir_override is not None and str(output_dir_override).strip():
-            out_dir = Path(output_dir_override).expanduser()
-        else:
-            out_dir = Path(_env_str("LITGET_OUTPUT_DIR", "./downloads")).expanduser()
+        out_dir = (
+            Path(output_dir_override).expanduser()
+            if output_dir_override is not None and str(output_dir_override).strip()
+            else Path(_env_str("LITGET_OUTPUT_DIR", "./downloads")).expanduser()
+        )
+        timeout = network.get("timeout_sec")
+        try:
+            http_timeout = float(timeout) if timeout is not None else 25.0
+        except (TypeError, ValueError):
+            http_timeout = 25.0
+        try:
+            challenge_wait = float(browser.get("challenge_wait_sec", 30.0))
+        except (TypeError, ValueError):
+            challenge_wait = 30.0
+        headless = browser.get("headless", True)
+        auto_login = login.get("auto", True)
+        captcha_ocr = login.get("captcha_ocr", True)
 
-        storage_state_path = data_dir / "storage_state.json"
         return cls(
+            config_dir=config_dir,
             data_dir=data_dir,
-            browser_profile_dir=data_dir / "browser-profile",
-            storage_state_path=storage_state_path,
-            storage_lock_path=data_dir / "storage_state.json.lock",
-            login_lock_path=data_dir / "auth_login.lock",
-            site_list_cache_path=data_dir / "site_list_cache.json",
-            acl_cache_path=data_dir / "acl_cache.json",
             default_output_dir=out_dir,
-            http_timeout=_env_float("LITGET_HTTP_TIMEOUT", 25.0),
+            http_timeout=_env_float("LITGET_HTTP_TIMEOUT", http_timeout),
             browser_timeout=_env_float("LITGET_BROWSER_TIMEOUT", 45.0),
             login_timeout=_env_float("LITGET_LOGIN_TIMEOUT", 300.0),
-            unpaywall_email=_env_str("UNPAYWALL_EMAIL") or _env_str("PAPER_SEARCH_MCP_UNPAYWALL_EMAIL"),
-            openalex_api_key=_env_str("OPENALEX_API_KEY") or _env_str("PAPER_SEARCH_MCP_OPENALEX_API_KEY"),
+            openalex_api_key=_env_str("OPENALEX_API_KEY"),
             ncbi_api_key=_env_str("NCBI_API_KEY"),
-            auto_login=_env_bool("LITGET_AUTO_LOGIN", True),
+            auto_login=auto_login if isinstance(auto_login, bool) else True,
+            captcha_ocr=captcha_ocr if isinstance(captcha_ocr, bool) else True,
+            auth_failure_cooldown=_env_nonneg_float("LITGET_AUTH_FAILURE_COOLDOWN", 300.0),
+            browser_headless=headless if isinstance(headless, bool) else True,
+            challenge_wait_sec=max(0.0, challenge_wait),
+            username=username,
+            password=password,
+            credential_source=source,
+            config_error=error,
         )
 
+    def _payload(self) -> dict[str, Any]:
+        return {
+            "version": CONFIG_VERSION,
+            "account": {"username": self.username, "password": self.password},
+            "browser": {
+                "headless": self.browser_headless,
+                "challenge_wait_sec": self.challenge_wait_sec,
+            },
+            "network": {"timeout_sec": self.http_timeout},
+            "login": {"auto": self.auto_login, "captcha_ocr": self.captcha_ocr},
+        }
+
+    def save(self) -> None:
+        """Atomically persist the current config with restrictive permissions."""
+        _secure_dir(self.config_dir)
+        tmp = self.config_path.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(self._payload(), ensure_ascii=False, indent=2), encoding="utf-8")
+            _secure_file(tmp)
+            tmp.replace(self.config_path)
+            _secure_file(self.config_path)
+        except OSError as exc:
+            raise ConfigError(f"无法写入配置文件 {self.config_path}: {exc}") from exc
+        self.config_error = ""
+
     def ensure_data_dir(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.browser_profile_dir.mkdir(parents=True, exist_ok=True)
+        _secure_dir(self.data_dir)
+
+    def ensure_config_dir(self) -> None:
+        _secure_dir(self.config_dir)
+
+    # ---- credentials
+
+    def credentials(self) -> Credentials | None:
+        if self.username and self.password:
+            return Credentials(self.username, self.password, self.credential_source or "config")
+        return None
+
+    def save_credentials(self, username: str, password: str) -> bool:
+        username = (username or "").strip()
+        if not username or not password:
+            return False
+        self.username, self.password, self.credential_source = username, password, "config"
+        try:
+            self.save()
+        except ConfigError:
+            return False
+        return True
+
+    def delete_credentials(self) -> bool:
+        had = bool(self.username or self.password)
+        self.username, self.password, self.credential_source = "", "", "none"
+        try:
+            self.save()
+        except ConfigError:
+            return False
+        return had
+
+    def credential_status(self) -> dict[str, Any]:
+        return {
+            "saved": bool(self.username and self.password),
+            "source": self.credential_source if self.username and self.password else None,
+            "username": self.username if self.username and self.password else None,
+            "config_path": str(self.config_path),
+            "config_error": self.config_error or None,
+        }
+
+    def public_dict(self) -> dict[str, Any]:
+        """Doctor-safe view: never includes the password."""
+        return {
+            "config_path": str(self.config_path),
+            "data_dir": str(self.data_dir),
+            "account": {
+                "username": self.username or None,
+                "saved": bool(self.username and self.password),
+                "source": self.credential_source if self.username and self.password else None,
+            },
+            "browser": {
+                "headless": self.browser_headless,
+                "challenge_wait_sec": self.challenge_wait_sec,
+                "cache_dir": str(self.browser_cache_dir),
+            },
+            "network": {"timeout_sec": self.http_timeout},
+            "login": {"auto": self.auto_login, "captcha_ocr": self.captcha_ocr},
+            "config_error": self.config_error or None,
+        }
+
+
+def saved_username(config: AppConfig) -> str:
+    return (config.username or "").strip()

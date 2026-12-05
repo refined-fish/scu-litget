@@ -1,18 +1,19 @@
-"""Cross-source metadata resolution, ID crosswalk, OA discovery, and SCU access planning."""
+"""Cross-source metadata resolution, ID crosswalk, and SCU access planning."""
 
 from __future__ import annotations
 
 import asyncio
 import re
+import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote, urlparse
-import xml.etree.ElementTree as ET
 
 import httpx
 
-from .config import CARSI_DS_URL, DEFAULT_UA, AppConfig
+from .config import CARSI_DS_URL, AppConfig
 from .identifiers import normalize_pii, parse_identifier
 from .models import AccessPlan, PaperMetadata, ParsedIdentifier
+from .session_store import public_client
 from .webvpn import probe_webvpn_acl, to_webvpn_url
 
 _PII_IN_URL_RE = re.compile(r"/pii/([A-Z0-9-]+)", re.IGNORECASE)
@@ -146,16 +147,6 @@ async def _query_crossref(client: httpx.AsyncClient, doi: str) -> dict[str, Any]
     return msg if isinstance(msg, dict) else None
 
 
-async def _query_unpaywall(client: httpx.AsyncClient, doi: str, email: str) -> dict[str, Any] | None:
-    if not email or not doi:
-        return None
-    return await _fetch_json(
-        client,
-        f"https://api.unpaywall.org/v2/{quote(doi, safe='/')}",
-        params={"email": email},
-    )
-
-
 async def _query_arxiv_api(client: httpx.AsyncClient, arxiv_id: str) -> dict[str, Any] | None:
     try:
         resp = await client.get(
@@ -233,7 +224,7 @@ def _extract_pii_from_crossref(cr: dict[str, Any] | None) -> str | None:
 
 
 async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedIdentifier, PaperMetadata, AccessPlan]:
-    """Resolve an identifier across OpenAlex, Europe PMC, NCBI IDConv, Crossref, and optional Unpaywall."""
+    """Resolve metadata and build an SCU routing plan (no OA full-text discovery)."""
     parsed = parse_identifier(raw_identifier)
     meta = PaperMetadata(
         doi=parsed.doi,
@@ -243,20 +234,14 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         pii=parsed.pii,
         landing_url=parsed.url,
     )
-    oa_pdf_candidates: list[str | None] = []
     primary_landing_candidates: list[str | None] = []
-    fallback_landing_candidates: list[str | None] = []
 
-    async with httpx.AsyncClient(
-        timeout=config.http_timeout,
-        follow_redirects=True,
-        headers={"User-Agent": DEFAULT_UA},
-    ) as client:
-        oa_task = _query_openalex(client, parsed, config)
-        epmc_task = _query_epmc(client, parsed)
-        oa_data, epmc_data = await asyncio.gather(oa_task, epmc_task)
+    async with public_client(config) as client:
+        oa_data, epmc_data = await asyncio.gather(
+            _query_openalex(client, parsed, config),
+            _query_epmc(client, parsed),
+        )
 
-        # Backfill identifiers from OpenAlex
         if oa_data:
             meta.sources.append("openalex")
             meta.openalex_id = _strip_id_url(oa_data.get("id"), r"(W\d+)$")
@@ -283,35 +268,16 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
                 ]
 
             primary_loc = oa_data.get("primary_location") or {}
-            src = primary_loc.get("source") or {}
-            if isinstance(src, dict) and src.get("display_name"):
-                meta.journal = str(src["display_name"]).strip()
-
-            oa_info = oa_data.get("open_access") or {}
-            if isinstance(oa_info, dict):
-                meta.is_oa = bool(oa_info.get("is_oa")) or meta.is_oa
-                meta.oa_status = str(oa_info.get("oa_status") or meta.oa_status)
-
-            best_oa = oa_data.get("best_oa_location") or {}
-            if isinstance(best_oa, dict):
-                oa_pdf_candidates.append(best_oa.get("pdf_url"))
-                fallback_landing_candidates.append(best_oa.get("landing_page_url"))
             if isinstance(primary_loc, dict):
-                if primary_loc.get("is_oa"):
-                    oa_pdf_candidates.append(primary_loc.get("pdf_url"))
+                src = primary_loc.get("source") or {}
+                if isinstance(src, dict) and src.get("display_name"):
+                    meta.journal = str(src["display_name"]).strip()
                 primary_landing_candidates.append(primary_loc.get("landing_page_url"))
-            for loc in oa_data.get("locations") or []:
-                if not isinstance(loc, dict):
-                    continue
-                if loc.get("is_oa"):
-                    oa_pdf_candidates.append(loc.get("pdf_url"))
-                fallback_landing_candidates.append(loc.get("landing_page_url"))
 
             inv_abs = oa_data.get("abstract_inverted_index")
             if inv_abs and not meta.abstract:
                 meta.abstract = reconstruct_openalex_abstract(inv_abs)
 
-        # Backfill from Europe PMC (preferred abstract quality + PMC/EPMC availability)
         if epmc_data:
             meta.sources.append("europepmc")
             if not meta.title and epmc_data.get("title"):
@@ -342,51 +308,20 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
             if not meta.doi and epmc_data.get("doi"):
                 meta.doi = str(epmc_data["doi"]).strip()
 
-            meta.in_pmc = str(epmc_data.get("inPMC") or "").upper() == "Y"
-            meta.in_epmc = str(epmc_data.get("inEPMC") or "").upper() == "Y"
-            is_oa_epmc = str(epmc_data.get("isOpenAccess") or "").upper() == "Y"
-            if is_oa_epmc:
-                meta.is_oa = True
-                if meta.oa_status == "unknown":
-                    meta.oa_status = "pmc_or_epmc_oa"
-
-            ft_urls = ((epmc_data.get("fullTextUrlList") or {}).get("fullTextUrl")) or []
-            if isinstance(ft_urls, list):
-                for item in ft_urls:
-                    if not isinstance(item, dict):
-                        continue
-                    doc_style = str(item.get("documentStyle") or "").lower()
-                    avail = str(item.get("availabilityCode") or "").upper()
-                    u = item.get("url")
-                    if doc_style == "pdf" and avail in ("OA", "F"):
-                        oa_pdf_candidates.append(u)
-                    elif doc_style == "html" and avail in ("OA", "F"):
-                        fallback_landing_candidates.append(u)
-
-        # If we still lack PMCID or DOI, try NCBI ID Converter + Crossref + arXiv + optional Unpaywall
         idconv_target = meta.pmcid or meta.pmid or meta.doi
-        follow_tasks: list[Any] = []
-        need_idconv = bool(idconv_target and (not meta.pmcid or not meta.doi or not meta.pmid))
-        need_crossref = bool(meta.doi)
-        need_arxiv = bool(meta.arxiv_id and (not meta.title or not meta.abstract))
-        need_unpaywall = bool(meta.doi and config.unpaywall_email)
-
-        follow_tasks.append(_query_ncbi_idconv(client, idconv_target) if need_idconv and idconv_target else asyncio.sleep(0))
-        follow_tasks.append(_query_crossref(client, meta.doi) if need_crossref and meta.doi else asyncio.sleep(0))
-        follow_tasks.append(_query_arxiv_api(client, meta.arxiv_id) if need_arxiv and meta.arxiv_id else asyncio.sleep(0))
-        follow_tasks.append(
-            _query_unpaywall(client, meta.doi, config.unpaywall_email)
-            if need_unpaywall and meta.doi
-            else asyncio.sleep(0)
-        )
-
-        idconv_res, cr_res, arxiv_res, upw_res = await asyncio.gather(*follow_tasks)
+        follow_tasks: list[Any] = [
+            _query_ncbi_idconv(client, idconv_target) if idconv_target else asyncio.sleep(0),
+            _query_crossref(client, meta.doi) if meta.doi else asyncio.sleep(0),
+            _query_arxiv_api(client, meta.arxiv_id)
+            if meta.arxiv_id and (not meta.title or not meta.abstract)
+            else asyncio.sleep(0),
+        ]
+        idconv_res, cr_res, arxiv_res = await asyncio.gather(*follow_tasks)
 
         if isinstance(idconv_res, dict):
             meta.sources.append("ncbi_idconv")
             if not meta.pmcid and idconv_res.get("pmcid"):
                 meta.pmcid = str(idconv_res["pmcid"]).upper()
-                meta.in_pmc = True
             if not meta.pmid and idconv_res.get("pmid"):
                 meta.pmid = str(idconv_res["pmid"])
             if not meta.doi and idconv_res.get("doi"):
@@ -418,10 +353,6 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
                 meta.pii = _extract_pii_from_crossref(cr_res)
             if cr_res.get("URL"):
                 primary_landing_candidates.append(cr_res.get("URL"))
-            for link in cr_res.get("link") or []:
-                if isinstance(link, dict) and "pdf" in str(link.get("content-type") or "").lower():
-                    if meta.is_oa:
-                        oa_pdf_candidates.append(link.get("URL"))
 
         if isinstance(arxiv_res, dict):
             meta.sources.append("arxiv")
@@ -436,44 +367,14 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
             if not meta.doi and arxiv_res.get("doi"):
                 meta.doi = arxiv_res["doi"]
 
-        if isinstance(upw_res, dict):
-            meta.sources.append("unpaywall")
-            if upw_res.get("is_oa"):
-                meta.is_oa = True
-                if meta.oa_status in ("unknown", "closed"):
-                    meta.oa_status = str(upw_res.get("oa_status") or "oa")
-            best = upw_res.get("best_oa_location") or {}
-            if isinstance(best, dict):
-                oa_pdf_candidates.append(best.get("url_for_pdf"))
-                fallback_landing_candidates.append(best.get("url"))
-            for loc in upw_res.get("oa_locations") or []:
-                if isinstance(loc, dict):
-                    oa_pdf_candidates.append(loc.get("url_for_pdf"))
-                    fallback_landing_candidates.append(loc.get("url"))
-
-        # Built-in OA deterministic URLs when PMCID / arXiv ID are known
-        if meta.pmcid:
-            meta.in_pmc = True
-            oa_pdf_candidates.append(
-                f"https://europepmc.org/backend/ptpmcrender.fcgi?accid={meta.pmcid}&blobtype=pdf"
-            )
-            fallback_landing_candidates.append(f"https://pmc.ncbi.nlm.nih.gov/articles/{meta.pmcid}/")
-        if meta.arxiv_id:
-            meta.is_oa = True
-            if meta.oa_status == "unknown":
-                meta.oa_status = "green_arxiv"
-            oa_pdf_candidates.append(f"https://arxiv.org/pdf/{meta.arxiv_id}.pdf")
-            fallback_landing_candidates.append(f"https://arxiv.org/abs/{meta.arxiv_id}")
-
-        # Elsevier 10.1016/* smart PII routing (e.g. Lancet/Cell -> ScienceDirect WebVPN whitelist)
         if meta.doi and meta.doi.lower().startswith(_DOI_PREFIX_ELSEVIER) and not meta.pii:
             meta.pii = await _resolve_elsevier_pii(client, meta.doi)
 
         if meta.pii:
-            sd_url = f"https://www.sciencedirect.com/science/article/pii/{meta.pii}"
-            primary_landing_candidates.insert(0, sd_url)
+            primary_landing_candidates.insert(
+                0, f"https://www.sciencedirect.com/science/article/pii/{meta.pii}"
+            )
 
-        # Prefer authoritative publisher URL (primary_location / doi.org redirect) over OA mirror repositories
         deduped_primary = _dedup_urls(primary_landing_candidates)
         chosen_landing = next(
             (u for u in deduped_primary if "doi.org" not in (urlparse(u).hostname or "").lower()),
@@ -483,23 +384,16 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
             redirected = await _probe_doi_redirect_host(client, meta.doi)
             if redirected:
                 chosen_landing = redirected
-        if not chosen_landing:
-            deduped_fallback = _dedup_urls(fallback_landing_candidates)
-            chosen_landing = next(
-                (u for u in deduped_fallback if "doi.org" not in (urlparse(u).hostname or "").lower()),
-                deduped_primary[0] if deduped_primary else (deduped_fallback[0] if deduped_fallback else None),
-            )
-
+        if not chosen_landing and deduped_primary:
+            chosen_landing = deduped_primary[0]
         if not chosen_landing and meta.doi:
             chosen_landing = f"https://doi.org/{meta.doi}"
 
         meta.landing_url = chosen_landing
         if chosen_landing:
             meta.publisher_domain = (urlparse(chosen_landing).hostname or "").lower() or None
-        meta.oa_pdf_urls = _dedup_urls(oa_pdf_candidates)
         meta.sources = list(dict.fromkeys(meta.sources))
 
-    # Build SCU institutional AccessPlan
     notes: list[str] = []
     webvpn_supported: bool | None = None
     webvpn_target_url: str | None = None
@@ -528,25 +422,13 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         else:
             scu_channel = "carsi"
             notes.append(
-                f"Domain '{probe_domain}' is not directly whitelisted on SCU WebVPN (HTTP 403); use CARSI/library portal."
+                f"Domain '{probe_domain}' is not directly whitelisted on SCU WebVPN; use CARSI/library portal."
             )
     elif meta.doi:
         scu_channel = "carsi"
         carsi_target_url = CARSI_DS_URL
 
-    if meta.pmcid or (meta.in_pmc or meta.in_epmc) and meta.is_oa:
-        recommended_tier = "pmc_jats"
-    elif meta.arxiv_id:
-        recommended_tier = "arxiv_html"
-    elif meta.oa_pdf_urls:
-        recommended_tier = "oa_pdf"
-    elif scu_channel == "webvpn":
-        recommended_tier = "scu_webvpn"
-    elif scu_channel == "carsi":
-        recommended_tier = "scu_carsi"
-    else:
-        recommended_tier = "manual_assist"
-
+    recommended_tier = "scu_webvpn" if scu_channel == "webvpn" else "scu_carsi" if scu_channel == "carsi" else "manual_assist"
     plan = AccessPlan(
         recommended_tier=recommended_tier,
         scu_channel=scu_channel,

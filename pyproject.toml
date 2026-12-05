@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "scu-lit"
-version = "0.2.0"
-description = "Tiered academic literature retrieval CLI & global AI Agent skill (OA first, SCU WebVPN/CARSI fallback)."
+version = "0.4.0"
+description = "SCU institutional literature retrieval CLI & AI Agent skill (WebVPN/CARSI, CloakBrowser 0.6.5, OCR login)."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
@@ -18,7 +18,10 @@ dependencies = [
     "lxml>=5.0.0",
     "pymupdf>=1.24.0",
     "pymupdf4llm>=0.0.17",
-    "playwright>=1.49.0",
+    # CloakBrowser 0.6.5 is incompatible with Playwright 1.65 (`playwright._impl._js_handle`).
+    "playwright==1.62.0",
+    "cloakbrowser==0.6.5",
+    "ddddocr==1.6.1",
     "filelock>=3.16.0",
 ]
 
@@ -48,13 +51,20 @@ include = [
     "/skill",
     "/scripts",
     "/tests",
+    "/docs",
     "/README.md",
     "/LICENSE",
     "/.env.example",
+    "/config.example.json",
     "/pyproject.toml",
+]
+exclude = [
+    "/docs/PRINCIPLES.local.md",
+    "/docs/PRINCIPLES.local.sha256",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

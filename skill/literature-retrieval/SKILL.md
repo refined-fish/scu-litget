@@ -1,89 +1,72 @@
 ---
 name: literature-retrieval
 description: >-
-  Use when searching academic literature (biomedical via PubMed/Europe PMC or
-  cross-disciplinary via OpenAlex/Crossref/arXiv), resolving article metadata
-  and abstracts, retrieving full-text Markdown or PDFs with tiered fallback
-  (open-access first, then Sichuan University WebVPN/CARSI institutional login),
-  or probing and downloading high-resolution figures and supplementary materials.
+  Use when a DOI, PMID, PMCID, arXiv ID, Elsevier PII, or publisher URL is already
+  known and the user needs the article's PDF, full-text Markdown, figures, or
+  supplementary materials through Sichuan University (SCU) institutional access
+  (WebVPN / CARSI). This skill drives the `litget` CLI; it does not perform
+  keyword search or literature discovery.
 ---
 
-# Academic Literature Tiered Retrieval (`literature-retrieval`)
+# SCU Institutional Literature Retrieval (`litget`)
 
-Follow a **progressive, on-demand retrieval** workflow. Do NOT fetch full texts, PDFs, or all figures up front when the user only needs screening or abstracts.
+`litget` 只负责一件事：**用四川大学机构身份获取已确定文献的 PDF / 正文 / 图表 / 补充材料**。调用方先确定要哪篇文献，再把标识符交给它。
 
-## Tool Roles
+## 输入契约
 
-| Layer | Tool | When to Use |
-| :--- | :--- | :--- |
-| **Biomedical Discovery & MeSH** | `pubmed_*` MCP tools (`pubmed_search_articles`, `pubmed_fetch_articles`, `pubmed_europepmc_search`, `pubmed_lookup_mesh`, `pubmed_fetch_citation_metrics`) | First choice for biomedical/clinical/dental topics, MeSH grounding, preprints, and NIH iCite metrics. |
-| **Multidisciplinary Discovery** | `paper-search` CLI (`paper-search search "<query>" -s openalex,crossref,pubmed -n 10`) | Broad cross-disciplinary search (OpenAlex, Crossref, arXiv, bioRxiv, medRxiv, Semantic Scholar, DOAJ, CORE, etc.). |
-| **Tiered Full-Text, PDF, Assets & SCU Access** | `litget` CLI (`info`, `text`, `pdf`, `assets`, `auth`, `open`, `setup`, `doctor`) | Single-article resolution, OA-first retrieval, SCU WebVPN/CARSI fallback for paywalled articles, high-res figures/supplements, and global skill setup. |
+支持：
 
-## 4-Stage Progressive Workflow
+- DOI：`10.1016/j.phrs.2025.xxxxxx`
+- PMID / PMCID
+- arXiv ID
+- Elsevier PII
+- 出版商文章 URL
 
-### Stage 1: Discovery & Screening (Metadata & Abstracts Only)
-1. Search with `pubmed_search_articles` (biomedical) or `paper-search search "<query>" -s openalex,crossref,pubmed -n 10` (broad/interdisciplinary).
-2. For specific DOIs, PMIDs, PMCIDs, arXiv IDs, or publisher URLs, run:
-   ```bash
-   litget info "<id>" --compact
-   ```
-   Check `metadata` (title, abstract, cross-IDs, `is_oa`) and `access_plan` (`recommended_tier`, `scu_channel`).
+如果用户只有关键词、没有具体文献，本 Skill 不负责检索；请让用户先用其自行安装的检索工具确定 DOI/URL。
 
-### Stage 2: Structured Full Text on Demand
-1. First inspect the section outline before dumping large text into context:
-   ```bash
-   litget text "<id>" --outline -o "<workspace_dir>" --compact
-   ```
-2. Then request only the needed sections or a bounded excerpt:
-   ```bash
-   litget text "<id>" --sections "Methods,Results" --max-chars 25000 -o "<workspace_dir>" --compact
-   ```
-   - `litget text` automatically prefers **PMC / Europe PMC JATS XML** (with Markdown tables) → **arXiv HTML** → **OA PDF Markdown** (`pymupdf4llm`) → **SCU institutional HTML / PDF**.
+## 命令
 
-### Stage 3: Original PDF Archiving (OA First → SCU Institutional Fallback)
-When the original PDF is needed (archiving, reading figures/layout via `read_file`, or non-XML articles):
+所有命令输出 UTF-8 JSON；Agent 调用时加 `--compact`。
+
 ```bash
+# 1. 元数据、出版商、SCU 路由建议
+litget info "<id>" --compact
+
+# 2. 下载并校验 PDF
 litget pdf "<id>" -o "<workspace_dir>" --compact
+
+# 3. 正文 Markdown
+litget text "<id>" --outline -o "<workspace_dir>" --compact
+litget text "<id>" --sections "Methods,Results" --max-chars 25000 -o "<workspace_dir>" --compact
+
+# 4. 图表/补充材料
+litget assets "<id>" --probe -o "<workspace_dir>" --compact
+litget assets "<id>" --download --types figures -o "<workspace_dir>" --compact
+litget assets "<id>" --download --types supplements --names "mmc1" -o "<workspace_dir>" --compact
 ```
-- Tier 1 downloads OA PDFs directly and validates `%PDF-` + page count via PyMuPDF.
-- Tier 2 automatically falls back to SCU WebVPN (`*.webvpn.scu.edu.cn`, including `10.1016/*` Elsevier/Lancet/Cell PII rerouting to ScienceDirect) or CARSI.
 
-### Stage 4: High-Resolution Figures & Supplementary Materials
-1. Always probe the manifest first (zero heavy downloads):
-   ```bash
-   litget assets "<id>" --probe -o "<workspace_dir>" --compact
-   ```
-   *(Add `--force-institution` if the article is paywalled and figures come from publisher HTML.)*
-2. Download only the required assets:
-   ```bash
-   litget assets "<id>" --download --types figures -o "<workspace_dir>" --compact
-   litget assets "<id>" --download --types supplements --names "mmc1,MOESM" -o "<workspace_dir>" --compact
-   ```
+遇到人机验证时，桌面环境可加 `--headed`；无 GUI 服务器会返回错误码，不要反复重试。
 
-## Handling SCU Authentication & Human Verification Gates
+## 认证与 OCR
 
-### On-Demand Interactive Browser Login (Default)
-- `litget` never stores plaintext passwords, never uses OCR/auto-bypass for CAPTCHAs, and does not run background auto-persistence.
-- When `litget pdf`, `litget text`, or `litget assets` requires SCU institutional access and the local session is missing or expired, `litget` **automatically launches a visible local Edge/Chrome login window** (`https://webvpn.scu.edu.cn/auth/login`) and waits for the user to complete SCU unified login manually, then resumes the retrieval command automatically.
-- **Agent execution guidance**: When running `litget` on paywalled papers, allow sufficient command timeout (180–300s) and remind the user to complete login in the popped-up browser window if prompted on `stderr`. Only pass `--no-auto-login` in strictly non-interactive/headless environments.
-- Manual session management commands remain available: `litget auth login`, `litget auth status --compact`, `litget auth logout`.
+- 首次使用由用户运行 `litget init`（安装器也会自动进入）输入账号密码；凭据保存在用户配置文件。
+- 冷启动无有效会话时，`litget` 自动：复用会话 → 静默 SSO → 配置中的账号密码 → 本地 OCR 验证码。
+- 验证码 OCR 失败会回退终端人工输入；非交互环境返回 `scu_auth_required`（退出码 2）。
+- Agent 不应读取、转写或自行输入验证码；让 `litget` 的 OCR/人工回退处理。
 
-### Error Handling (`error.kind`)
-Inspect `error.kind` when `litget` exits non-zero:
+## 错误处理
 
-- **`scu_auth_required` (exit code 2)**:
-  Occurs if the user closed the auto-popped login window before completing authentication, timed out, or ran with `--no-auto-login` / `LITGET_AUTO_LOGIN=0`. Re-run the command (without `--no-auto-login`) or ask the user to run:
-  ```bash
-  litget auth login
-  ```
+- `scu_auth_required`（2）：需要用户运行 `litget auth login` 或更新配置。
+- `human_verification_required`（3）：CloakBrowser 未能通过挑战；桌面用 `--headed`，服务器提示用户在桌面处理。
+- `browser_unavailable`（4）：CloakBrowser/内核不可用；建议 `litget doctor`。
+- `service`（5）：网络/出版商错误；可重试一次，不要循环。
+- 输入/配置错误（1/6）：检查标识符或配置文件。
 
-- **`human_verification_required` (exit code 3)**:
-  **NEVER** attempt to bypass, click, OCR, or script around a CAPTCHA, Turnstile, or anti-bot gate. Immediately stop automated retries and instruct the user to run the headed command so they can complete verification in person:
-  ```bash
-  litget pdf "<id>" --headed -o "<workspace_dir>"
-  # or for first-time CARSI institution selection:
-  litget open "<id>" --carsi
-  ```
+## 边界
 
-For full CLI flags, setup/doctor commands, publisher-specific notes, and WebVPN whitelist details, read [cli-and-publishers.md](./references/cli-and-publishers.md).
+- 只使用 SCU 机构通道；不判断 OA/非 OA，不做公开全文抓取。
+- 不做文献发现、关键词检索、跨库聚合。
+- 不负责安装其他检索工具。
+- 不承诺所有出版商全自动；旧版 CloakBrowser 内核失效时按错误提示人工处理。
+
+更多 CLI 参数、配置项与出版商路由见 [cli-and-publishers.md](./references/cli-and-publishers.md)。

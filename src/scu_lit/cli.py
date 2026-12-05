@@ -4,39 +4,58 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
-from pathlib import Path
+import logging
+import os
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .assets import download_assets, probe_assets
-from .browser_auth import (
+from .auth import (
+    auth_hint,
+    auth_login,
+    auth_logout,
+    auth_save_credentials,
+    auth_status,
+    run_with_scu_auth_retry,
+)
+from .config import CARSI_DS_URL, AppConfig, ConfigError
+from .environment import (
+    cloakbrowser_install_command,
+    has_gui,
+    install_hints,
+    is_interactive,
+)
+from .errors import (
     BrowserUnavailableError,
     HumanVerificationRequiredError,
     ScuAuthRequiredError,
-    auth_login,
-    auth_logout,
-    auth_status,
-    open_browser_context,
-    run_with_scu_auth_retry,
-)
-from .config import CARSI_DS_URL, AppConfig
-from .fulltext_oa import (
-    fetch_arxiv_html_markdown,
-    fetch_jats_xml,
-    format_jats_markdown,
-    parse_jats_xml,
 )
 from .institutional import (
     build_institutional_target_url,
     fetch_institutional_pdf,
     fetch_institutional_text,
 )
+from .metadata import resolve_paper
 from .models import make_error, make_ok
-from .pdf_oa import download_oa_pdf, extract_markdown_from_pdf, validate_pdf_file
-from .resolver import resolve_paper
-from .setup_env import install_global_skill, run_doctor, uninstall_global_skill
+from .onboarding import (
+    ensure_onboarding,
+    mark_completed,
+    mark_skipped,
+    onboarding_status,
+    reset_onboarding,
+    run_onboarding,
+)
+from .pdf import validate_pdf_file
+from .setup_env import (
+    install_global_skill,
+    run_doctor,
+    setup_cloakbrowser,
+    uninstall_global_skill,
+)
 from .webvpn import to_webvpn_url
 
 
@@ -52,6 +71,26 @@ def _split_csv(raw: str | None) -> list[str] | None:
         return None
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     return parts or None
+
+
+def _read_password(args: argparse.Namespace, *, prompt: str = "密码: ") -> str:
+    """Read a password from stdin (never from argv) for non-interactive credential provisioning."""
+    if getattr(args, "password_stdin", False):
+        if sys.stdin is None:
+            raise ValueError("标准输入不可用，无法读取 --password-stdin。")
+        line = sys.stdin.readline()
+        if not line:
+            raise ValueError("--password-stdin 未从标准输入读取到密码。")
+        password = line.rstrip("\r\n")
+        if not password:
+            raise ValueError("密码不能为空。")
+        return password
+    if sys.stdin is not None and sys.stdin.isatty():
+        password = getpass.getpass(prompt, stream=sys.stderr)
+        if not password:
+            raise ValueError("密码不能为空。")
+        return password
+    raise ValueError("非交互式终端必须使用 --password-stdin 从标准输入提供密码。")
 
 
 async def _cmd_info(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -73,8 +112,7 @@ async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     out_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = out_dir / f"{parsed.slug}.pdf"
 
-    # Reuse valid local PDF if already cached unless user forces institutional re-download
-    if pdf_path.is_file() and not args.force_institution:
+    if pdf_path.is_file():
         ok, pages, _ = validate_pdf_file(pdf_path)
         if ok:
             return make_ok(
@@ -88,22 +126,13 @@ async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 }
             ), 0
 
-    # Tier 1: Public OA PDF
-    if not args.force_institution and meta.oa_pdf_urls:
-        oa_res = await download_oa_pdf(meta.oa_pdf_urls, pdf_path, config)
-        if oa_res:
-            oa_res["tier"] = "tier1_public_oa"
-            oa_res["metadata"] = meta.to_dict()
-            return make_ok(oa_res), 0
-
-    # Tier 2: SCU Institutional Fallback
     inst_res = await run_with_scu_auth_retry(
         lambda: fetch_institutional_pdf(meta, plan, pdf_path, config, headed=args.headed),
         config,
         headed=args.headed,
         auto_login=not args.no_auto_login,
     )
-    inst_res["tier"] = f"tier2_scu_{plan.scu_channel}"
+    inst_res["tier"] = f"scu_{plan.scu_channel}"
     inst_res["access_plan"] = plan.to_dict()
     inst_res["metadata"] = meta.to_dict()
     return make_ok(inst_res), 0
@@ -118,95 +147,6 @@ async def _cmd_text(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     pdf_path = out_dir / f"{parsed.slug}.pdf"
     sections = _split_csv(args.sections)
 
-    # Tier 1A: PMC / Europe PMC JATS XML
-    if not args.force_institution and meta.pmcid:
-        try:
-            xml_text, xml_src = await fetch_jats_xml(meta.pmcid, config)
-            jats_parsed = parse_jats_xml(xml_text, meta.pmcid)
-            md_out, render_meta = format_jats_markdown(
-                jats_parsed,
-                outline=args.outline,
-                sections_filter=sections,
-                max_chars=args.max_chars,
-            )
-            if not args.outline and not sections and not args.max_chars:
-                md_path.write_text(md_out, encoding="utf-8")
-            elif not md_path.exists():
-                full_md, _ = format_jats_markdown(jats_parsed, outline=False)
-                md_path.write_text(full_md, encoding="utf-8")
-
-            return make_ok(
-                {
-                    "tier": "tier1_pmc_jats",
-                    "source": xml_src,
-                    "markdown_path": str(md_path.resolve()),
-                    "content": md_out,
-                    "render": render_meta,
-                    "assets_count": len(jats_parsed.assets),
-                    "metadata": meta.to_dict(),
-                }
-            ), 0
-        except Exception:
-            pass
-
-    # Tier 1B: arXiv HTML
-    if not args.force_institution and meta.arxiv_id:
-        arxiv_res = await fetch_arxiv_html_markdown(
-            meta.arxiv_id,
-            config,
-            outline=args.outline,
-            sections_filter=sections,
-            max_chars=args.max_chars,
-        )
-        if arxiv_res:
-            md_out, render_meta = arxiv_res
-            md_path.write_text(md_out, encoding="utf-8")
-            return make_ok(
-                {
-                    "tier": "tier1_arxiv_html",
-                    "source": "arxiv_html",
-                    "markdown_path": str(md_path.resolve()),
-                    "content": md_out,
-                    "render": render_meta,
-                    "metadata": meta.to_dict(),
-                }
-            ), 0
-
-    # Tier 1C: Public OA PDF -> Markdown
-    if not args.force_institution:
-        if pdf_path.is_file() and validate_pdf_file(pdf_path)[0]:
-            oa_pdf_ok = True
-            pdf_src = "local_cache"
-        elif meta.oa_pdf_urls:
-            oa_res = await download_oa_pdf(meta.oa_pdf_urls, pdf_path, config)
-            oa_pdf_ok = oa_res is not None
-            pdf_src = "oa_direct"
-        else:
-            oa_pdf_ok = False
-            pdf_src = ""
-
-        if oa_pdf_ok:
-            md_out, render_meta = extract_markdown_from_pdf(
-                pdf_path,
-                outline=args.outline,
-                sections_filter=sections,
-                max_chars=args.max_chars,
-            )
-            if not md_path.exists() or (not args.outline and not sections and not args.max_chars):
-                md_path.write_text(md_out, encoding="utf-8")
-            return make_ok(
-                {
-                    "tier": "tier1_oa_pdf_markdown",
-                    "source": pdf_src,
-                    "pdf_path": str(pdf_path.resolve()),
-                    "markdown_path": str(md_path.resolve()),
-                    "content": md_out,
-                    "render": render_meta,
-                    "metadata": meta.to_dict(),
-                }
-            ), 0
-
-    # Tier 2: SCU Institutional Channel (authenticated DOM or PDF -> Markdown)
     md_out, render_meta = await run_with_scu_auth_retry(
         lambda: fetch_institutional_text(
             meta,
@@ -225,7 +165,7 @@ async def _cmd_text(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     )
     return make_ok(
         {
-            "tier": f"tier2_scu_{plan.scu_channel}",
+            "tier": f"scu_{plan.scu_channel}",
             "source": render_meta.get("source"),
             "markdown_path": str(md_path.resolve()),
             "pdf_path": render_meta.get("pdf_path") or (str(pdf_path.resolve()) if pdf_path.is_file() else None),
@@ -247,7 +187,6 @@ async def _cmd_assets(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         meta,
         plan,
         config,
-        use_institution=args.force_institution,
         headed=args.headed,
         auto_login=not args.no_auto_login,
     )
@@ -288,13 +227,63 @@ async def _cmd_auth(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         try_renew = bool(args.renew) and not bool(args.no_renew)
         data = await auth_status(config, try_silent_renew=try_renew)
         return make_ok(data), 0
+    if args.auth_action == "save":
+        username = (args.username or "").strip()
+        if not username:
+            return make_error(
+                "input",
+                "`litget auth save` 需要 `--username <学工号>`。",
+                hint="示例：`litget auth save --username 2024xxxxxx`（随后隐藏输入密码），或从密钥工具管道传入：`... | litget auth save --username 2024xxxxxx --password-stdin`。",
+            ), 1
+        data = auth_save_credentials(username, _read_password(args), config=config)
+        if data.get("saved"):
+            mark_completed(config, reason="auth save")
+            return make_ok(data), 0
+        return make_error(
+            "config_write_failed",
+            "账号密码未能写入配置文件。",
+            hint=f"请检查配置目录权限：{config.config_dir}；服务器环境可用 LITGET_SCU_USERNAME / LITGET_SCU_PASSWORD 注入。",
+            details=data,
+        ), 6
     if args.auth_action == "login":
-        data = await auth_login(config, timeout_sec=args.timeout)
+        password = _read_password(args) if args.password_stdin else None
+        data = await auth_login(
+            config,
+            timeout_sec=args.timeout,
+            username=args.username,
+            password=password,
+            save=args.save,
+        )
+        if data.get("authenticated"):
+            mark_completed(config, reason="auth login")
         return make_ok(data), 0
     if args.auth_action == "logout":
-        data = auth_logout(config)
+        data = auth_logout(config, forget=args.forget)
+        if args.forget:
+            reset_onboarding(config)
         return make_ok(data), 0
     return make_error("input", f"Unknown auth action: {args.auth_action}"), 1
+
+
+async def _cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    config = AppConfig.load()
+    if args.skip:
+        mark_skipped(config)
+        return make_ok({"status": "skipped", **onboarding_status(config)}), 0
+    res = await run_onboarding(
+        config,
+        force=args.force,
+        login_now=not args.no_login,
+    )
+    status = res.get("status")
+    if status == "save_failed":
+        return make_error(
+            "config_write_failed",
+            "初始化完成，但账号密码未能写入配置文件。",
+            hint=f"请检查配置目录权限：{config.config_dir}；服务器环境可用 LITGET_SCU_USERNAME / LITGET_SCU_PASSWORD 注入。",
+            details=res,
+        ), 6
+    return make_ok(res), 0
 
 
 async def _cmd_setup(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -304,17 +293,33 @@ async def _cmd_setup(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         include_codex=args.codex,
         custom_skill_dir=args.skill_dir,
     )
+    browser_res = setup_cloakbrowser(config, args.browser)
+    init_res = None
+    if not args.no_init:
+        init_res = await run_onboarding(config, login_now=not args.login)
+        if init_res.get("status") == "completed":
+            mark_completed(config, reason="setup")
     login_res = None
     if args.login:
         login_res = await auth_login(config)
+        if login_res.get("authenticated"):
+            mark_completed(config, reason="setup login")
     doctor_res = await run_doctor(config)
+    code = 0
+    browser_status = browser_res.get("status")
+    if args.browser == "install" and browser_status not in ("installed", "available", "skipped"):
+        code = 4
+    if init_res and init_res.get("status") == "save_failed":
+        code = 6
     return make_ok(
         {
             "skill_install": skill_res,
+            "browser_setup": browser_res,
+            "onboarding": init_res,
             "login": login_res,
             "doctor": doctor_res,
         }
-    ), 0
+    ), code
 
 
 async def _cmd_install_skill(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -337,8 +342,71 @@ async def _cmd_doctor(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     return make_ok(res), 0
 
 
+def _remove_tree(path: Path, removed: list[str]) -> None:
+    if path.is_dir():
+        import shutil
+
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(str(path))
+
+
+async def _cmd_uninstall(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    """Remove this tool's managed Skill and private CloakBrowser cache.
+
+    The uv tool environment itself is removed by scripts/uninstall.* after this process exits.
+    Config, credentials, session and logs are kept unless --purge is given.
+    """
+    config = AppConfig.load()
+    skill_res = uninstall_global_skill()
+    removed: list[str] = []
+    _remove_tree(config.browser_cache_dir, removed)
+    try:
+        config.installation_path.unlink(missing_ok=True)
+        removed.append(str(config.installation_path))
+    except OSError:
+        pass
+
+    if args.purge:
+        if not args.yes and is_interactive():
+            answer = input("将删除配置、账号密码、会话和日志。确认？[y/N]: ").strip().lower()
+            if answer not in ("y", "yes", "是"):
+                return make_error("cancelled", "已取消 --purge。"), 1
+        config.delete_credentials()
+        _remove_tree(config.browser_profile_dir, removed)
+        for path in (
+            config.storage_state_path,
+            config.site_list_cache_path,
+            config.acl_cache_path,
+            config.device_id_path,
+            config.onboarding_path,
+            config.config_path,
+        ):
+            try:
+                path.unlink(missing_ok=True)
+                removed.append(str(path))
+            except OSError:
+                pass
+        _remove_tree(config.data_dir, removed)
+        _remove_tree(config.config_dir, removed)
+
+    return make_ok(
+        {
+            "skill": skill_res,
+            "removed": removed,
+            "purged": bool(args.purge),
+            "next": "运行 scripts/uninstall.ps1 或 scripts/uninstall.sh 移除 uv tool 环境。",
+        }
+    ), 0
+
+
 async def _cmd_open(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     config = AppConfig.load()
+    if not has_gui():
+        return make_error(
+            "gui_unavailable",
+            "`litget open` needs a desktop session to show a browser window (none detected, e.g. SSH/headless).",
+            hint="在有桌面的电脑上运行该命令；若检测有误可设置环境变量 LITGET_GUI=1。",
+        ), 4
     _, meta, plan = await resolve_paper(args.identifier, config)
     if args.carsi:
         target = meta.landing_url or (f"https://doi.org/{meta.doi}" if meta.doi else CARSI_DS_URL)
@@ -355,7 +423,9 @@ async def _cmd_open(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         target = build_institutional_target_url(meta, plan)
         channel_used = plan.scu_channel
 
-    async with open_browser_context(config, headed=True, require_auth=False) as (context, _, page):
+    from .browser_auth import open_browser_context
+
+    async with open_browser_context(config, headed=True) as (context, page):
         await page.goto(target, wait_until="domcontentloaded", timeout=int(config.browser_timeout * 1000))
         # Wait until user closes all pages in the interactive window
         while context.pages:
@@ -373,14 +443,14 @@ async def _cmd_open(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="litget",
-        description="Tiered academic literature retrieval CLI (OA first, SCU WebVPN/CARSI fallback).",
+        description="SCU institutional literature retrieval CLI (WebVPN/CARSI).",
     )
     parser.add_argument("--version", action="version", version=f"litget {__version__}")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
     # info
-    p_info = sub.add_parser("info", help="Resolve metadata, cross-IDs, OA status, and SCU access plan")
+    p_info = sub.add_parser("info", help="Resolve metadata and SCU routing plan")
     p_info.add_argument("identifier", help="DOI, PMID, PMCID, arXiv ID, PII, or URL")
     p_info.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
@@ -391,18 +461,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_text.add_argument("--outline", action="store_true", help="Return section headings and lengths only")
     p_text.add_argument("--sections", help="Comma-separated section title substrings (e.g. Methods,Results)")
     p_text.add_argument("--max-chars", type=int, help="Maximum returned characters")
-    p_text.add_argument("--force-institution", action="store_true", help="Skip Tier 1 OA and use SCU channel")
     p_text.add_argument("--headed", action="store_true", help="Use visible browser window for manual gates")
-    p_text.add_argument("--no-auto-login", action="store_true", help="Disable auto browser popup when SCU session is invalid")
+    p_text.add_argument("--no-auto-login", action="store_true", help="Do not log in automatically (only silent SSO renewal); fail with exit code 2")
     p_text.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
     # pdf
-    p_pdf = sub.add_parser("pdf", help="Download and validate original PDF (OA first -> SCU fallback)")
+    p_pdf = sub.add_parser("pdf", help="Download and validate a PDF through the SCU channel")
     p_pdf.add_argument("identifier", help="DOI, PMID, PMCID, arXiv ID, PII, or URL")
     p_pdf.add_argument("-o", "--output", help="Output directory (default: ./downloads)")
-    p_pdf.add_argument("--force-institution", action="store_true", help="Skip Tier 1 OA and use SCU channel")
     p_pdf.add_argument("--headed", action="store_true", help="Use visible browser window for manual gates")
-    p_pdf.add_argument("--no-auto-login", action="store_true", help="Disable auto browser popup when SCU session is invalid")
+    p_pdf.add_argument("--no-auto-login", action="store_true", help="Do not log in automatically (only silent SSO renewal); fail with exit code 2")
     p_pdf.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
     # assets
@@ -415,17 +483,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_assets.add_argument("--names", help="Comma-separated filename/label filters")
     p_assets.add_argument("-o", "--output", help="Output directory (default: ./downloads)")
     p_assets.add_argument("--pdf", help="Local PDF path for embedded image fallback extraction")
-    p_assets.add_argument("--force-institution", action="store_true", help="Probe/download via SCU browser context")
     p_assets.add_argument("--headed", action="store_true", help="Use visible browser window")
-    p_assets.add_argument("--no-auto-login", action="store_true", help="Disable auto browser popup when SCU session is invalid")
+    p_assets.add_argument("--no-auto-login", action="store_true", help="Do not log in automatically (only silent SSO renewal); fail with exit code 2")
     p_assets.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
     # auth
-    p_auth = sub.add_parser("auth", help="Manage persistent SCU institutional browser session")
-    p_auth.add_argument("auth_action", choices=("login", "status", "logout"), help="Auth operation")
+    p_auth = sub.add_parser("auth", help="Manage the persistent SCU institutional session and saved credentials")
+    p_auth.add_argument("auth_action", choices=("login", "status", "logout", "save"), help="Auth operation")
+    p_auth.add_argument("--username", help="Username for login/save (password is prompted or read from stdin)")
+    p_auth.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read the password from the first line of stdin instead of prompting (never pass passwords in argv)",
+    )
+    p_auth.add_argument(
+        "--save",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="With login: save credentials on success (--save) or do not save/ask (--no-save)",
+    )
+    p_auth.add_argument("--forget", action="store_true", help="With logout: also delete saved SCU credentials")
     p_auth.add_argument("--timeout", type=float, help="Interactive login timeout seconds (default: 300)")
-    p_auth.add_argument("--renew", action="store_true", help="Attempt silent CAS renewal during status")
-    p_auth.add_argument("--no-renew", action="store_true", help="Legacy flag; silent renewal is disabled by default")
+    p_auth.add_argument("--renew", action="store_true", help="Attempt silent IdP SSO renewal during status")
+    p_auth.add_argument("--no-renew", action="store_true", help=argparse.SUPPRESS)
     p_auth.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
     # open
@@ -436,9 +516,23 @@ def build_parser() -> argparse.ArgumentParser:
     ch_grp.add_argument("--carsi", action="store_true", help="Open direct URL for CARSI / Institutional Login")
     p_open.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
+    # init
+    p_init = sub.add_parser("init", aliases=["onboard"], help="Save SCU credentials for automatic login")
+    p_init.add_argument("--skip", action="store_true", help="Skip now; ask again on the next litget startup")
+    p_init.add_argument("--force", action="store_true", help="Run onboarding even if credentials are already saved")
+    p_init.add_argument("--no-login", action="store_true", help="Only save credentials; do not verify login now")
+    p_init.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
+
     # setup
     p_setup = sub.add_parser("setup", help="Install global Agent skills and run environment diagnostics")
-    p_setup.add_argument("--login", action="store_true", help="Also launch interactive SCU login after installing skills")
+    p_setup.add_argument("--login", action="store_true", help="Also run interactive SCU login after installing skills")
+    p_setup.add_argument("--no-init", action="store_true", help="Skip the first-run credential onboarding")
+    p_setup.add_argument(
+        "--browser",
+        choices=("install", "skip"),
+        default="install",
+        help="Install/check the CloakBrowser 0.6.5 kernel (default) or skip",
+    )
     p_setup.add_argument("--claude", action="store_true", help="Also install skill into ~/.claude/skills")
     p_setup.add_argument("--codex", action="store_true", help="Also install skill into ~/.codex/skills")
     p_setup.add_argument("--skill-dir", help="Install skill into a custom directory instead of default global paths")
@@ -457,8 +551,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_uninstall_skill.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
     # doctor
-    p_doctor = sub.add_parser("doctor", help="Check CLI, browsers, companion tools, global skills, and SCU auth status")
+    p_doctor = sub.add_parser("doctor", help="Check CloakBrowser kernel, config, Skill and SCU auth")
     p_doctor.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
+
+    # uninstall
+    p_uninstall = sub.add_parser("uninstall", help="Remove this tool's Skill and private CloakBrowser cache")
+    p_uninstall.add_argument("--purge", action="store_true", help="Also delete config, credentials, session and logs")
+    p_uninstall.add_argument("--yes", action="store_true", help="Do not ask for --purge confirmation")
+    p_uninstall.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
     return parser
 
@@ -468,6 +568,11 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    level_name = os.environ.get("LITGET_LOG_LEVEL", "").strip().upper()
+    if level_name:
+        level = getattr(logging, level_name, None)
+        if isinstance(level, int):
+            logging.basicConfig(level=level, format="[litget] %(levelname)s %(message)s")
 
     parser = build_parser()
     args = parser.parse_args()
@@ -479,36 +584,66 @@ def main() -> None:
         "pdf": _cmd_pdf,
         "assets": _cmd_assets,
         "auth": _cmd_auth,
+        "init": _cmd_init,
+        "onboard": _cmd_init,
         "open": _cmd_open,
         "setup": _cmd_setup,
         "install-skill": _cmd_install_skill,
         "uninstall-skill": _cmd_uninstall_skill,
         "doctor": _cmd_doctor,
+        "uninstall": _cmd_uninstall,
     }
 
+    async def _dispatch() -> tuple[dict[str, Any], int]:
+        if args.command in ("text", "pdf", "assets", "open"):
+            try:
+                await ensure_onboarding(AppConfig.load())
+            except Exception as exc:  # onboarding must never block the requested command
+                print(f"[litget] 初始化检查失败（继续执行原命令）：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return await handlers[args.command](args)
+
     try:
-        payload, code = asyncio.run(handlers[args.command](args))
+        payload, code = asyncio.run(_dispatch())
+    except ConfigError as exc:
+        payload, code = make_error("config", str(exc)), 6
     except ValueError as exc:
         payload, code = make_error("input", str(exc)), 1
     except ScuAuthRequiredError as exc:
+        details: dict[str, Any] = {"reason": exc.reason}
+        if exc.retry_after is not None:
+            details["retry_after_sec"] = round(float(exc.retry_after), 1)
         payload = make_error(
             "scu_auth_required",
             str(exc),
-            hint="请重新运行命令并在自动弹出的 Edge/Chrome 窗口中完成四川大学统一身份认证登录，或手动执行 `litget auth login`。",
+            hint=auth_hint(AppConfig.load(), exc.reason),
+            details=details,
         )
         code = 2
     except HumanVerificationRequiredError as exc:
         ident = getattr(args, "identifier", "")
         cmd = args.command if args.command in ("pdf", "text", "assets") else "pdf"
+        hint = (
+            f'检测到人机验证/反爬拦截，请由本人运行 `litget {cmd} "{ident}" --headed` 在可见浏览器窗口中完成验证。'
+            if has_gui()
+            else "检测到人机验证/反爬拦截，当前无图形界面无法由本人完成验证；请在有桌面浏览器的电脑上使用 `--headed` 重试。"
+        )
         payload = make_error(
             "human_verification_required",
             str(exc),
-            hint=f'检测到人机验证/反爬拦截，请运行 `litget {cmd} "{ident}" --headed` 在可见窗口由本人完成验证。',
+            hint=hint,
             details={"url": exc.url, "reason": exc.reason},
         )
         code = 3
     except BrowserUnavailableError as exc:
-        payload, code = make_error("browser_unavailable", str(exc)), 4
+        payload = make_error(
+            "browser_unavailable",
+            str(exc),
+            details={
+                "install_hints": install_hints(),
+                "cloakbrowser_install_command": cloakbrowser_install_command(),
+            },
+        )
+        code = 4
     except Exception as exc:
         payload, code = make_error("service", str(exc)), 5
 

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "account": {
+    "username": "2024xxxxxx",
+    "password": "replace-with-your-password"
+  },
+  "browser": {
+    "headless": true,
+    "challenge_wait_sec": 30
+  },
+  "network": {
+    "timeout_sec": 25
+  },
+  "login": {
+    "auto": true,
+    "captcha_ocr": true
+  }
+}

@@ -36,13 +36,8 @@ class PaperMetadata:
     arxiv_id: str | None = None
     pii: str | None = None
     openalex_id: str | None = None
-    is_oa: bool = False
-    oa_status: str = "unknown"
-    oa_pdf_urls: list[str] = field(default_factory=list)
     landing_url: str | None = None
     publisher_domain: str | None = None
-    in_pmc: bool = False
-    in_epmc: bool = False
     sources: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -51,7 +46,7 @@ class PaperMetadata:
 
 @dataclass(slots=True)
 class AccessPlan:
-    recommended_tier: str  # pmc_jats | oa_pdf | arxiv_html | scu_webvpn | scu_carsi | manual_assist
+    recommended_tier: str  # scu_webvpn | scu_carsi | manual_assist
     scu_channel: str  # webvpn | carsi | unknown
     webvpn_supported: bool | None = None
     webvpn_target_url: str | None = None

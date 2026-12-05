@@ -2,17 +2,72 @@
 
 from __future__ import annotations
 
+import json
 import os
-from pathlib import Path
 import shutil
+import subprocess
 import sys
+import time
+from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .browser_auth import BrowserUnavailableError, auth_status, detect_browser_channel
+from .auth import auth_status
+from .browser_auth import cloakbrowser_available
+from .captcha_ocr import ocr_available
 from .config import AppConfig
+from .environment import (
+    cloakbrowser_install_command,
+    environment_summary,
+    install_hints,
+)
+from .onboarding import onboarding_status
 
 SKILL_NAME = "literature-retrieval"
+INSTALL_MARKER = ".scu-lit-install.json"
+
+
+def _package_version(name: str) -> str | None:
+    try:
+        from importlib.metadata import version
+
+        return version(name)
+    except Exception:
+        return None
+
+
+def _write_installation_manifest(config: AppConfig, browser_info: dict[str, Any]) -> None:
+    """Record what this installer owns, so update/uninstall never deletes unrelated components."""
+    config.ensure_data_dir()
+    manifest = {
+        "app": "scu-lit",
+        "version": __version__,
+        "installed_at": int(time.time()),
+        "python": sys.version.split()[0],
+        "platform": sys.platform,
+        "components": {
+            "scu-lit": __version__,
+            "playwright": _package_version("playwright"),
+            "cloakbrowser": _package_version("cloakbrowser"),
+            "ddddocr": _package_version("ddddocr"),
+        },
+        "cloakbrowser": {
+            "cache_dir": browser_info.get("cache_dir"),
+            "binary": browser_info.get("binary"),
+        },
+        "paths": {
+            "config_path": str(config.config_path),
+            "data_dir": str(config.data_dir),
+            "browser_cache_dir": str(config.browser_cache_dir),
+            "browser_profile_dir": str(config.browser_profile_dir),
+        },
+    }
+    try:
+        config.installation_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
 
 
 def locate_bundled_skill_dir() -> Path:
@@ -64,6 +119,40 @@ def _path_exists_any(path: Path) -> bool:
     return path.exists() or path.is_symlink() or _is_junction(path)
 
 
+def _is_managed_install(dest: Path) -> bool:
+    """Return True only for a directory this project installed (marker present)."""
+    try:
+        marker = dest / INSTALL_MARKER
+        return marker.is_file() and isinstance(json.loads(marker.read_text(encoding="utf-8")), dict)
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _write_install_marker(dest: Path) -> None:
+    try:
+        (dest / INSTALL_MARKER).write_text(
+            json.dumps({"app": "scu-lit", "version": __version__, "installed_at": int(time.time())}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _backup_existing(dest: Path) -> Path | None:
+    """Move a pre-existing unmanaged directory aside instead of deleting user data."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = dest.with_name(f"{dest.name}.backup-{stamp}")
+    suffix = 1
+    while _path_exists_any(backup):
+        backup = dest.with_name(f"{dest.name}.backup-{stamp}-{suffix}")
+        suffix += 1
+    try:
+        dest.rename(backup)
+        return backup
+    except OSError:
+        return None
+
+
 def _safe_remove_target(dest: Path) -> None:
     """Safely remove an existing skill directory, symlink, or Windows junction without deleting source files."""
     if _is_junction(dest):
@@ -110,11 +199,26 @@ def install_global_skill(
             except OSError:
                 pass
 
+        backup: Path | None = None
         if _path_exists_any(dest):
-            _safe_remove_target(dest)
+            if is_link:
+                _safe_remove_target(dest)
+            elif _is_managed_install(dest):
+                _safe_remove_target(dest)
+            else:
+                # Do not destroy a hand-written/user-managed skill directory: move it aside.
+                backup = _backup_existing(dest)
+                if backup is None:
+                    installed.append({"path": str(dest), "status": "skipped_unmanaged"})
+                    continue
 
         shutil.copytree(src_dir, dest)
-        installed.append({"path": str(dest), "status": "installed"})
+        _write_install_marker(dest)
+        entry = {"path": str(dest), "status": "installed"}
+        if backup is not None:
+            entry["status"] = "installed_with_backup"
+            entry["backup"] = str(backup)
+        installed.append(entry)
 
     return {
         "skill": SKILL_NAME,
@@ -141,6 +245,7 @@ def uninstall_global_skill(
         custom_skill_dir=custom_skill_dir,
     )
     removed: list[str] = []
+    skipped: list[str] = []
     for dest in targets:
         if not _path_exists_any(dest):
             continue
@@ -151,19 +256,85 @@ def uninstall_global_skill(
                     continue
             except OSError:
                 pass
+        if not is_link and not _is_managed_install(dest):
+            # Never delete a skill directory this project did not install.
+            skipped.append(str(dest))
+            continue
         _safe_remove_target(dest)
         removed.append(str(dest))
 
-    return {"skill": SKILL_NAME, "removed": removed}
+    return {"skill": SKILL_NAME, "removed": removed, "skipped": skipped}
+
+
+def _cloakbrowser_info(config: AppConfig) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "available": cloakbrowser_available(),
+        "cache_dir": str(config.browser_cache_dir),
+        "install_command": cloakbrowser_install_command(),
+    }
+    if not info["available"]:
+        info["install_hints"] = install_hints()
+        return info
+    os.environ["CLOAKBROWSER_CACHE_DIR"] = str(config.browser_cache_dir)
+    try:
+        import cloakbrowser
+
+        binary = cloakbrowser.binary_info()
+        if isinstance(binary, dict):
+            info["binary"] = binary
+    except Exception as exc:
+        info["binary_error"] = f"{type(exc).__name__}: {exc}"
+    return info
+
+
+def setup_cloakbrowser(config: AppConfig, mode: str = "install") -> dict[str, Any]:
+    """Ensure the CloakBrowser 0.6.5 kernel is installed in the project-private cache."""
+    config.ensure_data_dir()
+    config.browser_cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["CLOAKBROWSER_CACHE_DIR"] = str(config.browser_cache_dir)
+    result: dict[str, Any] = {
+        "mode": mode,
+        "cache_dir": str(config.browser_cache_dir),
+        "install_command": cloakbrowser_install_command(),
+    }
+    if not cloakbrowser_available():
+        result.update({"status": "missing_package", "install_hints": install_hints()})
+        return result
+    if mode == "skip":
+        result.update({"status": "skipped", "info": _cloakbrowser_info(config)})
+        _write_installation_manifest(config, result["info"])
+        return result
+    cmd = [sys.executable, "-m", "cloakbrowser", "install"]
+    print("[litget] 正在检查/下载 CloakBrowser 0.6.5 内核（首次约 500 MB）...", file=sys.stderr)
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            timeout=1800,
+            env={**os.environ},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        result["exit_code"] = proc.returncode
+        if proc.stdout:
+            result["stdout_tail"] = proc.stdout[-2000:]
+        if proc.stderr:
+            result["stderr_tail"] = proc.stderr[-2000:]
+    except (OSError, subprocess.SubprocessError) as exc:
+        result.update({"status": "install_failed", "error": f"{type(exc).__name__}: {exc}"})
+        return result
+    result["info"] = _cloakbrowser_info(config)
+    result["status"] = "installed" if result["exit_code"] == 0 else "install_failed"
+    _write_installation_manifest(config, result["info"])
+    return result
 
 
 async def run_doctor(config: AppConfig, *, home: Path | None = None) -> dict[str, Any]:
-    """Inspect CLI installation, local browsers, companion tools, global skills, and SCU auth status."""
-    try:
-        channel = detect_browser_channel()
-        browser_info: dict[str, Any] = {"available": True, "channel": channel}
-    except BrowserUnavailableError as exc:
-        browser_info = {"available": False, "error": str(exc)}
+    """Inspect CLI installation, environment, CloakBrowser kernel, Skill, config and SCU auth."""
+    env_info = environment_summary()
+    browser_info = _cloakbrowser_info(config)
 
     try:
         bundled_skill = str(locate_bundled_skill_dir())
@@ -179,6 +350,7 @@ async def run_doctor(config: AppConfig, *, home: Path | None = None) -> dict[str
         {
             "path": str(t),
             "installed": (t / "SKILL.md").is_file(),
+            "managed": _is_managed_install(t),
             "is_junction": _is_junction(t),
         }
         for t in skill_targets
@@ -190,15 +362,16 @@ async def run_doctor(config: AppConfig, *, home: Path | None = None) -> dict[str
         "version": __version__,
         "python": sys.executable,
         "litget_bin": shutil.which("litget"),
+        "environment": env_info,
         "browser": browser_info,
-        "companion_tools": {
-            "uv": shutil.which("uv") is not None,
-            "paper_search": shutil.which("paper-search") is not None,
-            "npx": shutil.which("npx") is not None,
-        },
+        "config": config.public_dict(),
+        "companion_tools": {"uv": shutil.which("uv") is not None},
         "bundled_skill_dir": bundled_skill,
         "global_skills": skill_status,
         "auto_login": config.auto_login,
+        "captcha_ocr_available": ocr_available(),
+        "captcha_ocr_enabled": config.captcha_ocr,
+        "onboarding": onboarding_status(config),
         "data_dir": str(config.data_dir),
         "auth": auth_info,
     }

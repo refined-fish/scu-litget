@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
-import xml.etree.ElementTree as ET
 
-from bs4 import BeautifulSoup
-import httpx
 import pymupdf
+from bs4 import BeautifulSoup
 
-from .browser_auth import open_browser_context, run_with_scu_auth_retry
-from .config import DEFAULT_UA, AppConfig
-from .fulltext_oa import fetch_jats_xml, parse_jats_xml
+from .auth import run_with_scu_auth_retry
+from .config import AppConfig
 from .identifiers import make_safe_slug
-from .institutional import _ensure_no_gate, build_institutional_target_url
+from .institutional import (
+    build_institutional_target_url,
+    ensure_no_gate_browser,
+    fetch_institutional_html,
+)
 from .models import AccessPlan, AssetItem, PaperMetadata
-from .webvpn import to_webvpn_url
 
 
 def _upgrade_publisher_image_url(url: str) -> str:
@@ -111,29 +111,6 @@ def _extract_dom_assets(page_url: str, html_text: str, source_tag: str) -> list[
     return assets
 
 
-async def _fetch_pmc_oa_package_info(pmcid: str, config: AppConfig) -> dict[str, str]:
-    """Query NCBI PMC OA web service to check available tgz/pdf links for a PMCID."""
-    out: dict[str, str] = {}
-    try:
-        async with httpx.AsyncClient(
-            timeout=min(config.http_timeout, 10.0),
-            headers={"User-Agent": DEFAULT_UA},
-        ) as client:
-            resp = await client.get("https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi", params={"id": pmcid})
-            if resp.status_code == 200 and "<OA>" in resp.text:
-                root = ET.fromstring(resp.text)
-                for link in root.findall(".//link"):
-                    fmt = (link.get("format") or "").lower()
-                    href = link.get("href") or ""
-                    if fmt and href:
-                        if href.startswith("ftp://ftp.ncbi.nlm.nih.gov/"):
-                            href = "https://ftp.ncbi.nlm.nih.gov/" + href[len("ftp://ftp.ncbi.nlm.nih.gov/"):]
-                        out[fmt] = href
-    except Exception:
-        pass
-    return out
-
-
 def extract_pdf_embedded_images(pdf_path: Path, out_dir: Path, *, min_dim: int = 80) -> list[AssetItem]:
     """Extract embedded images from a local PDF file (fallback when publisher HTML assets are unavailable)."""
     if not pdf_path.is_file():
@@ -178,96 +155,26 @@ def extract_pdf_embedded_images(pdf_path: Path, out_dir: Path, *, min_dim: int =
     return items
 
 
-def _merge_assets(primary: list[AssetItem], secondary: list[AssetItem]) -> list[AssetItem]:
-    """Merge asset lists preferring primary URLs while preserving rich captions from secondary."""
-    merged: list[AssetItem] = []
-    by_stem: dict[tuple[str, str], AssetItem] = {}
-
-    for item in primary:
-        stem = Path(item.name).stem.lower()
-        key = (item.kind, stem)
-        by_stem[key] = item
-        merged.append(item)
-
-    for item in secondary:
-        stem = Path(item.name).stem.lower()
-        key = (item.kind, stem)
-        if key in by_stem:
-            existing = by_stem[key]
-            if not existing.caption and item.caption:
-                existing.caption = item.caption
-            if not existing.label and item.label:
-                existing.label = item.label
-        else:
-            by_stem[key] = item
-            merged.append(item)
-    return merged
-
-
 async def probe_assets(
     meta: PaperMetadata,
     plan: AccessPlan,
     config: AppConfig,
     *,
-    use_institution: bool = False,
     headed: bool = False,
     auto_login: bool | None = None,
 ) -> list[AssetItem]:
-    """Probe available figures and supplementary materials without downloading large binaries."""
-    jats_assets: list[AssetItem] = []
-    pub_assets: list[AssetItem] = []
+    """Probe figures/supplements from the SCU-authenticated article page (no public fetch)."""
 
-    # 1. PMC / Europe PMC JATS XML
-    if meta.pmcid:
-        try:
-            xml_text, _ = await fetch_jats_xml(meta.pmcid, config)
-            parsed = parse_jats_xml(xml_text, meta.pmcid)
-            jats_assets.extend(parsed.assets)
-        except Exception:
-            pass
+    async def _probe_via_institution() -> list[AssetItem]:
+        page_url, html_text = await fetch_institutional_html(meta, plan, config, headed=headed)
+        return _extract_dom_assets(page_url, html_text, f"scu_{plan.scu_channel}_html")
 
-    # 2. Public publisher landing page HTML (often exposes higher-res masters & direct CDN URLs)
-    if meta.landing_url and not use_institution and (meta.is_oa or not jats_assets):
-        try:
-            async with httpx.AsyncClient(
-                timeout=config.http_timeout,
-                follow_redirects=True,
-                headers={"User-Agent": DEFAULT_UA},
-            ) as client:
-                r = await client.get(meta.landing_url)
-                if r.status_code == 200 and "<html" in r.text[:4000].lower():
-                    pub_assets.extend(_extract_dom_assets(str(r.url), r.text, "public_html"))
-        except httpx.HTTPError:
-            pass
-
-    assets = _merge_assets(pub_assets, jats_assets) if pub_assets else jats_assets
-
-    # 3. Institutional browser DOM probe when requested or when public probe is empty & SCU auth exists
-    effective_auto = config.auto_login if auto_login is None else auto_login
-    if (use_institution or (not assets and not meta.is_oa)) and (
-        headed or use_institution or effective_auto or config.storage_state_path.is_file()
-    ):
-        target_url = build_institutional_target_url(meta, plan)
-        timeout_ms = int(config.browser_timeout * 1000)
-
-        async def _probe_via_institution() -> list[AssetItem]:
-            async with open_browser_context(config, headed=headed, require_auth=not headed) as (_, _, page):
-                await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                await page.wait_for_timeout(1800)
-                await _ensure_no_gate(page, headed=headed)
-                html_text = await page.content()
-                return _extract_dom_assets(page.url, html_text, f"scu_{plan.scu_channel}_html")
-
-        dom_assets = await run_with_scu_auth_retry(
-            _probe_via_institution,
-            config,
-            headed=headed,
-            auto_login=auto_login,
-        )
-        if dom_assets:
-            assets = _merge_assets(dom_assets, assets)
-
-    return assets
+    return await run_with_scu_auth_retry(
+        _probe_via_institution,
+        config,
+        headed=headed,
+        auto_login=auto_login,
+    )
 
 
 def _filter_assets(
@@ -330,105 +237,53 @@ async def download_assets(
     downloaded: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
 
-    needs_browser = any(a.source.startswith("scu_") for a in selected)
+    def _store(item: AssetItem, final_url: str, ctype: str, body: bytes) -> None:
+        fname = Path(urlparse(final_url).path).name or item.name
+        ext = Path(fname).suffix or _infer_ext(ctype)
+        target = out_dir / (make_safe_slug(Path(fname).stem, 60) + ext)
+        target.write_bytes(body)
+        item.local_path = str(target.resolve())
+        item.size_bytes = len(body)
+        item.mime_type = ctype or None
+        downloaded.append(item.to_dict())
 
-    if selected and not needs_browser:
-        async with httpx.AsyncClient(
-            timeout=config.http_timeout,
-            follow_redirects=True,
-            headers={"User-Agent": DEFAULT_UA},
-        ) as client:
-            for item in selected:
-                if not item.url:
-                    failed.append({"name": item.name, "reason": "missing_url"})
-                    continue
-                urls_to_try = [item.url]
-                if not Path(urlparse(item.url).path).suffix:
-                    urls_to_try.extend([f"{item.url}.jpg", f"{item.url}.png", f"{item.url}.gif"])
-                if meta.pmcid and "pmc.ncbi.nlm.nih.gov/articles/instance/" in item.url:
-                    fname_tail = Path(urlparse(item.url).path).name
-                    if fname_tail:
-                        urls_to_try.append(f"https://europepmc.org/articles/{meta.pmcid}/bin/{fname_tail}")
+    def _is_asset(status: int, ctype: str, body: bytes) -> bool:
+        return status == 200 and len(body) > 256 and "text/html" not in ctype
 
-                ok_item = False
-                for u in urls_to_try:
-                    try:
-                        r = await client.get(u)
-                        ctype = (r.headers.get("content-type") or "").lower()
-                        if r.status_code == 200 and len(r.content) > 256 and "text/html" not in ctype:
-                            fname = Path(urlparse(str(r.url)).path).name or item.name
-                            ext = Path(fname).suffix or _infer_ext(ctype)
-                            safe_name = make_safe_slug(Path(fname).stem, 60) + ext
-                            target = out_dir / safe_name
-                            target.write_bytes(r.content)
-                            item.local_path = str(target.resolve())
-                            item.size_bytes = len(r.content)
-                            item.mime_type = ctype or None
-                            downloaded.append(item.to_dict())
-                            ok_item = True
-                            break
-                    except httpx.HTTPError:
-                        continue
-                if not ok_item:
-                    failed.append({"name": item.name, "url": item.url, "reason": "http_download_failed"})
+    if selected:
 
-    elif selected and needs_browser:
-        timeout_ms = int(config.browser_timeout * 1000)
+        async def _download_via_browser() -> None:
+            from .browser_auth import open_browser_context
 
-        async def _download_via_institution() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-            local_downloaded: list[dict[str, Any]] = []
-            local_failed: list[dict[str, Any]] = []
-            async with open_browser_context(config, headed=headed, require_auth=not headed) as (_, context, page):
-                # Visit article page first so cookies/Referer are warm
-                target_url = build_institutional_target_url(meta, plan)
+            target_url = build_institutional_target_url(meta, plan)
+            timeout_ms = int(config.browser_timeout * 1000)
+            async with open_browser_context(config, headed=headed) as (context, page):
+                # Visit the article page first so cookies/Referer are warm.
                 await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
                 await page.wait_for_timeout(1200)
-                await _ensure_no_gate(page, headed=headed)
-
+                await ensure_no_gate_browser(page, headed=headed, config=config)
                 for item in selected:
                     if not item.url:
-                        local_failed.append({"name": item.name, "reason": "missing_url"})
+                        failed.append({"name": item.name, "reason": "missing_url"})
                         continue
-                    urls_to_try = [to_webvpn_url(item.url)] if plan.scu_channel == "webvpn" else [item.url]
-                    if item.url not in urls_to_try:
-                        urls_to_try.append(item.url)
-
-                    ok_item = False
                     last_err = "download_failed"
-                    for req_url in urls_to_try:
-                        try:
-                            resp = await context.request.get(
-                                req_url,
-                                headers={"Referer": page.url},
-                                timeout=timeout_ms,
-                            )
-                            ctype = (resp.headers.get("content-type") or "").lower()
-                            body = await resp.body()
-                            if resp.status == 200 and len(body) > 256 and "text/html" not in ctype:
-                                fname = Path(urlparse(resp.url).path).name or item.name
-                                ext = Path(fname).suffix or _infer_ext(ctype)
-                                safe_name = make_safe_slug(Path(fname).stem, 60) + ext
-                                target = out_dir / safe_name
-                                target.write_bytes(body)
-                                item.local_path = str(target.resolve())
-                                item.size_bytes = len(body)
-                                item.mime_type = ctype or None
-                                local_downloaded.append(item.to_dict())
-                                ok_item = True
-                                break
-                            last_err = f"status_{resp.status}"
-                        except Exception as exc:
-                            last_err = str(exc)
-                    if not ok_item:
-                        local_failed.append({"name": item.name, "url": urls_to_try[0], "reason": last_err})
-            return local_downloaded, local_failed
+                    try:
+                        resp = await context.request.get(
+                            item.url,
+                            headers={"Referer": page.url},
+                            timeout=timeout_ms,
+                        )
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        body = await resp.body()
+                        if _is_asset(resp.status, ctype, body):
+                            _store(item, resp.url, ctype, body)
+                            continue
+                        last_err = f"status_{resp.status}"
+                    except Exception as exc:
+                        last_err = str(exc)
+                    failed.append({"name": item.name, "url": item.url, "reason": last_err})
 
-        downloaded, failed = await run_with_scu_auth_retry(
-            _download_via_institution,
-            config,
-            headed=headed,
-            auto_login=auto_login,
-        )
+        await run_with_scu_auth_retry(_download_via_browser, config, headed=headed, auto_login=auto_login)
 
     # If web assets failed or none existed, and we have a local PDF, offer PDF embedded image extraction
     pdf_images: list[dict[str, Any]] = []
@@ -436,15 +291,10 @@ async def download_assets(
         extracted = extract_pdf_embedded_images(pdf_fallback_path, out_dir / "pdf_images")
         pdf_images = [e.to_dict() for e in extracted]
 
-    pmc_oa_links: dict[str, str] = {}
-    if meta.pmcid and failed:
-        pmc_oa_links = await _fetch_pmc_oa_package_info(meta.pmcid, config)
-
     return {
         "output_dir": str(out_dir.resolve()),
         "requested_count": len(selected),
         "downloaded": downloaded,
         "failed": failed,
         "pdf_embedded_images": pdf_images,
-        "pmc_oa_packages": pmc_oa_links,
     }

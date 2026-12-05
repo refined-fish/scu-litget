@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import pytest
-
 from scu_lit.identifiers import make_safe_slug, normalize_pii, parse_identifier
 from scu_lit.institutional import build_institutional_target_url
+from scu_lit.metadata import _extract_pii_from_crossref, reconstruct_openalex_abstract
 from scu_lit.models import AccessPlan, PaperMetadata
-from scu_lit.resolver import reconstruct_openalex_abstract, _extract_pii_from_crossref
 from scu_lit.webvpn import (
     escape_webvpn_host,
     from_webvpn_url,

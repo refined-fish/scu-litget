@@ -1,49 +1,80 @@
-# CLI Options & SCU Institutional Routing Reference
+# `litget` CLI、配置与 SCU 路由参考
 
-## 1. `litget` Command Quick Reference
+## 1. 命令
 
-All commands output UTF-8 JSON (`{"ok": true, "data": ...}` or `{"ok": false, "error": {...}}`). Add `--compact` when invoking from an Agent to save tokens.
-
-| Command | Key Flags | Notes |
+| 命令 | 关键参数 | 说明 |
 | :--- | :--- | :--- |
-| `litget info <id>` | `--compact` | Resolves DOI, PMID, PMCID, arXiv ID, Elsevier PII, abstract, OA PDF candidates, and SCU WebVPN ACL status. |
-| `litget text <id>` | `-o <dir>`, `--outline`, `--sections <csv>`, `--max-chars <N>`, `--force-institution`, `--headed`, `--no-auto-login` | Progressive full-text Markdown. Saves `<slug>.md` in output directory; auto-opens login window if SCU session expired. |
-| `litget pdf <id>` | `-o <dir>`, `--force-institution`, `--headed`, `--no-auto-login` | Downloads and validates PDF (`%PDF-` + PyMuPDF page check); auto-opens login window if SCU session expired. |
-| `litget assets <id>` | `--probe` / `--download`, `--types figures,supplements`, `--names <csv>`, `-o <dir>`, `--pdf <path>`, `--force-institution`, `--headed`, `--no-auto-login` | Probes/downloads figure masters and supplements; falls back to extracting PDF embedded images if needed. |
-| `litget auth <op>` | `login`, `status`, `logout`, `--timeout <sec>`, `--renew` | Manages Edge/Chrome SCU session under `%LOCALAPPDATA%\scu-lit` (or `~/.local/share/scu-lit`). `status` checks live cookies without background auto-renewal unless `--renew` is passed. |
-| `litget open <id>` | `--webvpn` / `--carsi` | Opens article in visible persistent browser so user can complete CARSI institution binding or manual downloads. |
-| `litget setup` | `--login`, `--claude`, `--codex`, `--skill-dir <dir>` | Installs `literature-retrieval` into user global skill dirs (`~/.agents/skills/`, `~/.gemini/config/skills/`), optionally runs `auth login`, and executes `doctor`. |
-| `litget install-skill` | `--claude`, `--codex`, `--skill-dir <dir>` | Installs or refreshes the global `literature-retrieval` skill files only. |
-| `litget uninstall-skill` | `--skill-dir <dir>` | Removes installed `literature-retrieval` skill directories from user global dirs. |
-| `litget doctor` | `--compact` | Checks `litget` version, browser availability, `uv`/`paper-search`/`npx`, global skills, and SCU auth status. |
+| `litget info <id>` | `--compact` | 解析 DOI/PMID/PMCID/arXiv/PII/URL，返回元数据、出版商与 SCU 路由建议。 |
+| `litget pdf <id>` | `-o <dir>`、`--headed`、`--no-auto-login` | 下载并校验 PDF；`--headed` 用于人工完成挑战。 |
+| `litget text <id>` | `-o <dir>`、`--outline`、`--sections <csv>`、`--max-chars <N>`、`--headed` | 从 SCU 页面/PDF 提取 Markdown。 |
+| `litget assets <id>` | `--probe` / `--download`、`--types figures,supplements`、`--names <csv>`、`-o <dir>`、`--pdf <path>`、`--headed` | 探测/下载图表与补充材料。 |
+| `litget open <id>` | `--webvpn` / `--carsi` | 打开可见浏览器，人工完成 CARSI 机构绑定。 |
+| `litget init` | `--skip`、`--force`、`--no-login` | 首次配置：保存账号密码；跳过则下次启动提醒。 |
+| `litget auth <op>` | `login`、`status`、`logout`、`--forget`、`--renew` | 管理登录会话；`--forget` 删除配置中的密码。 |
+| `litget setup` | `--no-init`、`--claude`、`--codex` | 安装 Skill、检查组件、进入初始化。 |
+| `litget doctor` | `--compact` | 检查配置、CloakBrowser 内核、系统库、登录态。 |
 
-## 2. `paper-search` Multidisciplinary Search Reference
+## 2. 配置文件
 
-- Cross-source search (OpenAlex, Crossref, PubMed, Europe PMC):
-  ```bash
-  paper-search search "<query>" -s openalex,crossref,pubmed -n 10
-  ```
-- Preprints + OpenAlex:
-  ```bash
-  paper-search search "<query>" -s openalex,arxiv,biorxiv,medrxiv -n 10
-  ```
+- Windows：`%APPDATA%\scu-lit\config.json`
+- Linux：`~/.config/scu-lit/config.json`
 
-## 3. SCU Institutional Access Channels
+```json
+{
+  "version": 1,
+  "account": { "username": "2024xxxxxx", "password": "******" },
+  "browser": { "headless": true, "challenge_wait_sec": 30 },
+  "network": { "timeout_sec": 25 },
+  "login": { "auto": true }
+}
+```
 
-### SCU WebVPN v2 (`webvpn.scu.edu.cn`)
-- URL rewrite formula:
-  - `escaped_host = host.lower().replace("-", "--").replace(".", "-")`
-  - `https://{scheme}-{escaped_host}-{port}.webvpn.scu.edu.cn{path}{?query}`
-- Verified WebVPN-accessible domains (200/302):
-  `www.sciencedirect.com`, `www.cell.com`, `link.springer.com`, `www.nature.com`, `onlinelibrary.wiley.com`, `jamanetwork.com`, `academic.oup.com`, `www.tandfonline.com`, `journals.sagepub.com`, `pubs.acs.org`, `pubs.rsc.org`, `ieeexplore.ieee.org`, `kns.cnki.net`, `www.wanfangdata.com.cn`, `lib.scu.edu.cn`.
-- Verified WebVPN HTTP 403 domains (automatically routed to CARSI):
-  `www.thelancet.com`, `www.science.org`, `www.pnas.org`, `www.nejm.org`, `www.bmj.com`, `journals.lww.com`, `api.elsevier.com`.
-- **Elsevier / Lancet / Cell PII Optimization**:
-  DOIs under `10.1016/*` resolve their Elsevier PII via Crossref `alternative-id` or `linkinghub.elsevier.com` and automatically route to `www.sciencedirect.com/science/article/pii/{PII}` inside WebVPN.
+- 含明文密码；Windows 当前用户 ACL，Linux `0600`；勿提交/同步。
+- 环境变量覆盖：`LITGET_SCU_USERNAME`、`LITGET_SCU_PASSWORD`、`LITGET_CONFIG_DIR`、`LITGET_DATA_DIR`。
+- 数据目录（会话、profile、CloakBrowser 内核、日志）：
+  - Windows：`%LOCALAPPDATA%\scu-lit`
+  - Linux：`~/.local/share/scu-lit`
 
-## 4. Publisher Asset Rules
+## 3. 认证
 
-- **PMC / Europe PMC**: JATS `<fig>` and `<supplementary-material>` converted to Europe PMC `/bin/` URLs; `oa.fcgi` checked if a direct file fails.
-- **ScienceDirect**: Figure thumbnails (`grX.jpg` / `grX_sml.jpg`) automatically upgraded to `grX_lrg.jpg`; supplements match `mmc*`.
-- **Springer / Nature**: Figure URLs upgraded from `/lw685/` to `/full/`; supplements match `MOESM*`.
-- **Wiley**: Prefers `data-lg-src` for high-res figures; supplements match `supinfo`.
+登录顺序：
+
+1. 复用 `storage_state.json` 中的 WebVPN 会话；
+2. 静默 SSO 续期；
+3. 配置中的账号密码；
+4. 本地 OCR 识别验证码；失败回退人工。
+
+退出码：
+
+- `2`：需要登录/凭据；
+- `3`：人机验证无法自动完成；
+- `4`：CloakBrowser/内核不可用；
+- `5`：网络/服务错误；
+- `1/6`：输入/配置错误。
+
+## 4. SCU 通道路由
+
+### WebVPN v2
+
+```text
+escaped_host = host.lower().replace("-", "--").replace(".", "-")
+https://https-{escaped_host}-443.webvpn.scu.edu.cn/{path}
+```
+
+- 白名单域名直接走 WebVPN；
+- Elsevier/Lancet/Cell（`10.1016/*`）解析 PII，重写到
+  `www.sciencedirect.com/science/article/pii/{PII}`；
+- 非白名单或需要机构选择 → CARSI。
+
+### CARSI
+
+- 首次可能需要人工选择四川大学；
+- 使用 `litget open <id> --carsi` 打开可见浏览器完成；
+- Cookie 保存到 `storage_state.json`，后续复用。
+
+## 5. 浏览器与挑战
+
+- 固定 CloakBrowser 0.6.5（Playwright 1.62）；内核在私有缓存。
+- 挑战页先等待；失败时桌面 `--headed`，无 GUI 服务器返回错误。
+- 不自动升级到 0.7+（需要 license）。
+- `litget doctor` 可检查内核、系统库和配置。
