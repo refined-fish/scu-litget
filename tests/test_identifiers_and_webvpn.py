@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from scu_lit.identifiers import make_safe_slug, normalize_pii, parse_identifier
-from scu_lit.institutional import build_institutional_target_url
-from scu_lit.metadata import _extract_pii_from_crossref, reconstruct_openalex_abstract
-from scu_lit.models import AccessPlan, PaperMetadata
-from scu_lit.webvpn import (
+import pytest
+
+from scu_litget.identifiers import make_safe_slug, normalize_pii, parse_identifier
+from scu_litget.institutional import build_institutional_target_url
+from scu_litget.metadata import _extract_pii_from_crossref, reconstruct_openalex_abstract
+from scu_litget.models import AccessPlan, PaperMetadata
+from scu_litget.webvpn import (
     escape_webvpn_host,
     from_webvpn_url,
     is_webvpn_url,
@@ -32,13 +34,13 @@ def test_parse_identifier_variants() -> None:
     assert p_pmcid.kind == "pmcid"
     assert p_pmcid.pmcid == "PMC7759461"
 
-    p_arxiv = parse_identifier("https://arxiv.org/abs/2006.10256v1")
-    assert p_arxiv.kind == "arxiv"
-    assert p_arxiv.arxiv_id == "2006.10256v1"
-
     p_sd = parse_identifier("https://www.sciencedirect.com/science/article/pii/S0140673623012345")
     assert p_sd.kind == "url"
     assert p_sd.pii == "S0140673623012345"
+
+    p_nat = parse_identifier("https://www.nature.com/articles/s41586-021-03819-2")
+    assert p_nat.kind == "url"
+    assert p_nat.doi == "10.1038/s41586-021-03819-2"
 
 
 def test_normalize_pii_and_crossref_extraction() -> None:
@@ -71,15 +73,10 @@ def test_reconstruct_openalex_abstract() -> None:
     assert make_safe_slug("10.1038/s41586-020-2649-2") == "10.1038_s41586-020-2649-2"
 
 
-def test_arxiv_plan_uses_canonical_arxiv_url() -> None:
-    meta = PaperMetadata(arxiv_id="1706.03762", landing_url="https://arxiv.org/abs/1706.03762")
-    plan = AccessPlan(
-        recommended_tier="arxiv_direct",
-        scu_channel="arxiv",
-        webvpn_supported=None,
-        carsi_target_url=None,
-    )
-    assert build_institutional_target_url(meta, plan) == "https://arxiv.org/abs/1706.03762"
+def test_arxiv_identifiers_are_rejected_for_scu_only_scope() -> None:
+    for raw in ("1706.03762", "https://arxiv.org/abs/2006.10256v1", "10.48550/arXiv.1706.03762"):
+        with pytest.raises(ValueError, match="arXiv"):
+            parse_identifier(raw)
 
 
 def test_nature_doi_routes_via_springer_link_on_webvpn() -> None:

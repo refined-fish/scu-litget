@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from scu_lit import onboarding
-from scu_lit.cli import build_parser
-from scu_lit.config import AppConfig
+from scu_litget import onboarding
+from scu_litget.cli import build_parser
+from scu_litget.config import AppConfig
 
 
 def _cfg(tmp_path: Path) -> AppConfig:

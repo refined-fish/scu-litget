@@ -15,7 +15,7 @@ from urllib.parse import quote, urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from .config import CARSI_DS_URL, AppConfig
-from .errors import HumanVerificationRequiredError, ScuAuthRequiredError
+from .errors import FetchFailedError, HumanVerificationRequiredError, ScuAuthRequiredError
 from .models import AccessPlan, PaperMetadata
 from .pdf import extract_markdown_from_pdf, validate_pdf_bytes, validate_pdf_file
 from .session_store import load_site_list_cache
@@ -44,9 +44,10 @@ _JS_LOCATION_RE = re.compile(
     r"""(?:window\.|document\.|top\.)?location(?:\.href)?\s*(?:=|\.replace\(|\.assign\()\s*["']([^"']+)["']""",
     re.IGNORECASE,
 )
+_JSON_PDF_URL_RE = re.compile(r'"pdfUrl"\s*:\s*"([^"]+)"')
 
 
-class EngineFailure(RuntimeError):
+class EngineFailure(FetchFailedError):
     """The browser could not complete the step (not an auth or human-verification problem)."""
 
 
@@ -61,12 +62,7 @@ def _upgrade_http_if_known(url: str) -> str:
 
 
 def build_institutional_target_url(meta: PaperMetadata, plan: AccessPlan) -> str:
-    """Determine the best target URL for retrieval (arXiv, WebVPN, then original/CARSI)."""
-    if plan.scu_channel == "arxiv":
-        if meta.arxiv_id:
-            return f"https://arxiv.org/abs/{meta.arxiv_id}"
-        if meta.landing_url:
-            return meta.landing_url
+    """Determine the best target URL for SCU institutional retrieval (WebVPN, then CARSI/original)."""
     if meta.doi and meta.doi.lower().startswith(("10.1038/", "10.1007/")) and plan.scu_channel == "webvpn":
         return to_webvpn_url(f"https://link.springer.com/article/{meta.doi}")
     if plan.scu_channel == "webvpn" and plan.webvpn_target_url:
@@ -101,7 +97,7 @@ def _manual_hint(config: AppConfig, meta: PaperMetadata, plan: AccessPlan, targe
     channel = plan.scu_channel if plan.scu_channel in ("webvpn", "carsi") else "carsi"
     return (
         f"If the publisher requires selecting Sichuan University via CARSI/Institutional Login for the first "
-        f"time, run `litget open {meta.doi or target_url} --{channel}` on a machine with a desktop browser "
+        f"time, run `scu-litget open {meta.doi or target_url} --{channel}` on a machine with a desktop browser "
         f"(library/CARSI reference: {hint_url})."
     )
 
@@ -164,6 +160,7 @@ def _html_redirect_targets(page_url: str, html_text: str) -> list[str]:
     head = html_text[:200000]
     out = [urljoin(page_url, m.group(1).strip()) for m in _META_REFRESH_RE.finditer(head)]
     out += [urljoin(page_url, m.group(1).strip()) for m in _JS_LOCATION_RE.finditer(head)]
+    out += [urljoin(page_url, m.group(1).replace("\\/", "/").strip()) for m in _JSON_PDF_URL_RE.finditer(head)]
     soup = BeautifulSoup(head, "lxml")
     for tag, attr in (("iframe", "src"), ("embed", "src"), ("object", "data")):
         for el in soup.find_all(tag):
@@ -187,7 +184,7 @@ def _unique_http(urls: list[str]) -> list[str]:
 
 
 def _source_name(channel: str, suffix: str) -> str:
-    return f"arxiv_{suffix}" if channel == "arxiv" else f"scu_{channel}_{suffix}"
+    return f"scu_{channel}_{suffix}"
 
 
 def _pdf_result(dest_path: Path, data: bytes, url: str, source: str, pages: int) -> dict[str, Any]:
@@ -210,6 +207,7 @@ async def ensure_no_gate_browser(
     *,
     headed: bool,
     config: AppConfig,
+    http_status: int | None = None,
     wait_human_sec: float = 120.0,
 ) -> None:
     """Wait for JS challenges, then fall back to a human in headed mode."""
@@ -219,7 +217,12 @@ async def ensure_no_gate_browser(
     if not gate:
         return
 
-    if gate["kind"] == "human_verification_required" and config.challenge_wait_sec > 0:
+    # Only poll headless auto-pass on active JS challenges, not static WAF block pages.
+    if (
+        gate["kind"] == "human_verification_required"
+        and gate["reason"] != "cloudflare_waf_block"
+        and config.challenge_wait_sec > 0
+    ):
         deadline = asyncio.get_running_loop().time() + config.challenge_wait_sec
         while asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(1.5)
@@ -238,7 +241,12 @@ async def ensure_no_gate_browser(
                 return
     if gate["kind"] == "scu_auth_required":
         raise ScuAuthRequiredError(gate["message"])
-    raise HumanVerificationRequiredError(gate["message"], url=page.url, reason=gate["reason"])
+    raise HumanVerificationRequiredError(
+        gate["message"],
+        url=page.url,
+        reason=gate["reason"],
+        http_status=http_status,
+    )
 
 
 async def _find_and_click_pdf_button(page: Any, dest_path: Path, timeout_ms: int, source: str) -> dict[str, Any] | None:
@@ -302,15 +310,16 @@ async def _browser_fetch_pdf(
 
     async with open_browser_context(config, headed=headed) as (context, page):
         page.on("response", _on_response)
-        await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        nav_resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        last_status = getattr(nav_resp, "status", None) if nav_resp is not None else None
         await page.wait_for_timeout(1500)
-        await ensure_no_gate_browser(page, headed=headed, config=config)
+        await ensure_no_gate_browser(page, headed=headed, config=config, http_status=last_status)
         if captured:
             return _from_capture("intercept")
 
         pdf_urls = _candidate_pdf_urls_from_page(page.url, await page.content(), meta)
 
-        # 1. Direct fetch inside the authenticated browser context
+        # 1. Direct fetch inside the authenticated browser context (following HTML interstitial hops if needed)
         for pdf_url in pdf_urls:
             try:
                 api_resp = await context.request.get(
@@ -318,11 +327,28 @@ async def _browser_fetch_pdf(
                     headers={"Referer": page.url, "Accept": "application/pdf,*/*;q=0.8"},
                     timeout=timeout_ms,
                 )
+                last_status = api_resp.status
                 if api_resp.status == 200:
                     data = await api_resp.body()
                     ok, pages, _ = validate_pdf_bytes(data)
                     if ok:
                         return _pdf_result(dest_path, data, api_resp.url, _source_name(channel, "request"), pages)
+                    ctype = (api_resp.headers.get("content-type") or "").lower()
+                    if "html" in ctype:
+                        hop_html = data.decode("utf-8", errors="replace")
+                        for hop_url in _html_redirect_targets(api_resp.url, hop_html)[:4]:
+                            hop_resp = await context.request.get(
+                                hop_url,
+                                headers={"Referer": api_resp.url, "Accept": "application/pdf,*/*;q=0.8"},
+                                timeout=timeout_ms,
+                            )
+                            if hop_resp.status == 200:
+                                hop_data = await hop_resp.body()
+                                hop_ok, hop_pages, _ = validate_pdf_bytes(hop_data)
+                                if hop_ok:
+                                    return _pdf_result(
+                                        dest_path, hop_data, hop_resp.url, _source_name(channel, "request_hop"), hop_pages
+                                    )
             except Exception:
                 continue
 
@@ -331,11 +357,13 @@ async def _browser_fetch_pdf(
         if dl_res:
             return dl_res
 
-        # 3. Navigate to candidate PDF URLs (browser PDF viewer / download)
+        # 3. Navigate to candidate PDF URLs (browser PDF viewer / intermediate viewer / download)
         for pdf_url in pdf_urls[:3]:
             try:
                 async with page.expect_download(timeout=min(timeout_ms, 15000)) as dl_info:
-                    await page.goto(pdf_url, wait_until="commit", timeout=min(timeout_ms, 15000))
+                    step_resp = await page.goto(pdf_url, wait_until="commit", timeout=min(timeout_ms, 15000))
+                    if step_resp is not None and getattr(step_resp, "status", None):
+                        last_status = step_resp.status
                 dl = await dl_info.value
                 await dl.save_as(str(dest_path))
                 ok, pages, _ = validate_pdf_file(dest_path)
@@ -349,10 +377,34 @@ async def _browser_fetch_pdf(
                     }
                 dest_path.unlink(missing_ok=True)
             except Exception:
-                await ensure_no_gate_browser(page, headed=headed, config=config)
+                await ensure_no_gate_browser(page, headed=headed, config=config, http_status=last_status)
                 if captured:
                     return _from_capture("nav_intercept")
-        raise EngineFailure(f"no downloadable PDF found from {page.url}")
+                try:
+                    inter_html = await page.content()
+                except Exception:
+                    inter_html = ""
+                for hop_url in _html_redirect_targets(page.url, inter_html)[:3]:
+                    try:
+                        hop_resp = await context.request.get(
+                            hop_url,
+                            headers={"Referer": page.url, "Accept": "application/pdf,*/*;q=0.8"},
+                            timeout=min(timeout_ms, 20000),
+                        )
+                        if hop_resp.status == 200:
+                            hop_data = await hop_resp.body()
+                            hop_ok, hop_pages, _ = validate_pdf_bytes(hop_data)
+                            if hop_ok:
+                                return _pdf_result(
+                                    dest_path, hop_data, hop_resp.url, _source_name(channel, "nav_hop"), hop_pages
+                                )
+                    except Exception:
+                        continue
+        raise EngineFailure(
+            f"no downloadable PDF found from {page.url} (HTTP {last_status})",
+            url=page.url,
+            http_status=last_status,
+        )
 
 
 async def _browser_fetch_html(
@@ -362,9 +414,16 @@ async def _browser_fetch_html(
 
     target_url = build_institutional_target_url(meta, plan)
     async with open_browser_context(config, headed=headed) as (_, page):
-        await page.goto(target_url, wait_until="domcontentloaded", timeout=int(config.browser_timeout * 1000))
+        nav_resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=int(config.browser_timeout * 1000))
+        status = getattr(nav_resp, "status", None) if nav_resp is not None else None
         await page.wait_for_timeout(1800)
-        await ensure_no_gate_browser(page, headed=headed, config=config)
+        await ensure_no_gate_browser(page, headed=headed, config=config, http_status=status)
+        if status and status >= 400:
+            raise EngineFailure(
+                f"article page returned HTTP {status} at {page.url}",
+                url=page.url,
+                http_status=status,
+            )
         return page.url, await page.content()
 
 
@@ -385,7 +444,13 @@ async def fetch_institutional_pdf(
         return await _browser_fetch_pdf(meta, plan, dest_path, config, headed=headed)
     except EngineFailure as exc:
         target = build_institutional_target_url(meta, plan)
-        raise EngineFailure(f"{exc} {_manual_hint(config, meta, plan, target)}") from None
+        raise EngineFailure(
+            f"{exc} {_manual_hint(config, meta, plan, target)}",
+            url=exc.url or target,
+            http_status=exc.http_status,
+            challenge_type=exc.challenge_type,
+            browser=exc.browser,
+        ) from None
 
 
 async def fetch_institutional_html(
@@ -415,7 +480,11 @@ def _extract_article_html_sections(html_text: str, meta: PaperMetadata) -> list[
         title = " ".join(h.get_text(" ", strip=True).split())
         if not title:
             continue
-        paras = [" ".join(p.get_text(" ", strip=True).split()) for p in sec.find_all(["p"], recursive=False)]
+        paras = [
+            " ".join(p.get_text(" ", strip=True).split())
+            for p in sec.find_all("p")
+            if p.find_parent("section") is sec and not p.find_parent(["figure", "table", "aside"])
+        ]
         paras = [p for p in paras if p]
         if paras:
             sections.append((title, "\n\n".join(paras)))
@@ -464,10 +533,22 @@ async def fetch_institutional_text(
 
     if dom_sections:
         md_lines = [f"# {meta.title or 'Article'}", ""]
-        if meta.abstract:
-            md_lines.extend(["## Abstract", "", meta.abstract, ""])
         terms = [s.strip().lower() for s in (sections_filter or []) if s.strip()]
-        filtered = [(t, b) for t, b in dom_sections if any(term in t.lower() for term in terms)] if terms else dom_sections
+        has_dom_abstract = any(t.strip().lower() == "abstract" for t, _ in dom_sections)
+        wants_abstract = not terms or any("abstract" in term or term in "abstract" for term in terms)
+        if meta.abstract and not has_dom_abstract and wants_abstract and not outline:
+            md_lines.extend(["## Abstract", "", meta.abstract, ""])
+
+        def _matches_section(sec_title: str) -> bool:
+            low_t = sec_title.lower()
+            if any(term in low_t for term in terms):
+                return True
+            # Nature/Springer labels the opening body section "Main" instead of "Introduction".
+            if low_t == "main" and any("intro" in term or term == "main" for term in terms):
+                return True
+            return False
+
+        filtered = [(t, b) for t, b in dom_sections if _matches_section(t)] if terms else dom_sections
         md_path.parent.mkdir(parents=True, exist_ok=True)
 
         if outline:

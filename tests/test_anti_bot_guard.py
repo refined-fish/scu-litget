@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scu_lit.gates import classify_gate_signals
+from scu_litget.gates import classify_gate_signals
 
 
 def test_detects_cloudflare_turnstile_gate() -> None:
@@ -46,13 +46,26 @@ def test_detects_scu_webvpn_and_idaas_login_redirects() -> None:
 
 
 def test_detects_sciencedirect_headless_block_page() -> None:
+    huge_inline_style = "<style>" + ("A" * 80000) + "</style>"
     res = classify_gate_signals(
         url="https://https-www-sciencedirect-com-443.webvpn.scu.edu.cn/science/article/pii/S0003996925000184",
         title="ScienceDirect",
         html_text=(
-            "<html><body><h1>There was a problem providing the content you requested</h1>"
+            f"<html><head>{huge_inline_style}</head>"
+            "<body><h1>There was a problem providing the content you requested</h1>"
             "<p>::CLOUDFLARE_ERROR_1000S_BOX::</p></body></html>"
         ),
+    )
+    assert res is not None
+    assert res["kind"] == "human_verification_required"
+    assert res["reason"] == "cloudflare_waf_block"
+
+
+def test_detects_chinese_cloudflare_turnstile_title() -> None:
+    res = classify_gate_signals(
+        url="https://www.sciencedirect.com/science/article/pii/S0092867420304062",
+        title="请稍候…",
+        html_text="<html><body></body></html>",
     )
     assert res is not None
     assert res["kind"] == "human_verification_required"

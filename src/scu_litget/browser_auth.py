@@ -8,7 +8,9 @@ the system Chrome/Edge. There is no standard-Playwright or CDP fallback in the t
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import sys
 import time
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncIterator
@@ -19,6 +21,9 @@ from .config import AppConfig
 from .errors import BrowserUnavailableError
 from .gates import classify_gate_signals
 from .session_store import load_storage_state, save_storage_state
+
+# Keep CloakBrowser pinned to 0.6.5 without background binary updates or PyPI upgrade warnings.
+os.environ.setdefault("CLOAKBROWSER_AUTO_UPDATE", "false")
 
 if TYPE_CHECKING:  # pragma: no cover
     from playwright.async_api import BrowserContext, Page
@@ -78,6 +83,7 @@ async def open_browser_context(
 ) -> AsyncIterator[tuple["BrowserContext", "Page"]]:
     """Open a persistent CloakBrowser context under the project-private cache."""
     os.environ["CLOAKBROWSER_CACHE_DIR"] = str(config.browser_cache_dir)
+    os.environ.setdefault("CLOAKBROWSER_AUTO_UPDATE", "false")
     try:
         import cloakbrowser  # type: ignore[import-not-found]
     except Exception:
@@ -124,10 +130,11 @@ async def open_browser_context(
             "humanize": False,
         }
         try:
-            context = await cloakbrowser.launch_persistent_context_async(
-                user_data_dir=str(config.browser_profile_dir),
-                **launch_kwargs,
-            )
+            with contextlib.redirect_stdout(sys.stderr):
+                context = await cloakbrowser.launch_persistent_context_async(
+                    user_data_dir=str(config.browser_profile_dir),
+                    **launch_kwargs,
+                )
             await _seed_cookies(context, config)
             page = context.pages[0] if context.pages else await context.new_page()
             opened = True

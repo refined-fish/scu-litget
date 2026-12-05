@@ -23,8 +23,10 @@ from .environment import (
 )
 from .onboarding import onboarding_status
 
-SKILL_NAME = "literature-retrieval"
-INSTALL_MARKER = ".scu-lit-install.json"
+SKILL_NAME = "scu-litget"
+LEGACY_SKILL_NAME = "literature-retrieval"
+INSTALL_MARKER = ".scu-litget-install.json"
+LEGACY_INSTALL_MARKER = ".scu-lit-install.json"
 
 
 def _package_version(name: str) -> str | None:
@@ -40,13 +42,13 @@ def _write_installation_manifest(config: AppConfig, browser_info: dict[str, Any]
     """Record what this installer owns, so update/uninstall never deletes unrelated components."""
     config.ensure_data_dir()
     manifest = {
-        "app": "scu-lit",
+        "app": "scu-litget",
         "version": __version__,
         "installed_at": int(time.time()),
         "python": sys.version.split()[0],
         "platform": sys.platform,
         "components": {
-            "scu-lit": __version__,
+            "scu-litget": __version__,
             "playwright": _package_version("playwright"),
             "cloakbrowser": _package_version("cloakbrowser"),
             "ddddocr": _package_version("ddddocr"),
@@ -102,13 +104,18 @@ def default_global_skill_targets(
 
 
 def _legacy_global_skill_targets(home: Path | None = None) -> list[Path]:
-    """Old per-agent copies that this project may have created before the .agents-only policy."""
+    """Old skill locations that this project may have created under earlier names/policies."""
     base_home = Path(home).expanduser() if home is not None else Path.home()
-    return [
-        base_home / ".gemini" / "config" / "skills" / SKILL_NAME,
-        base_home / ".claude" / "skills" / SKILL_NAME,
-        base_home / ".codex" / "skills" / SKILL_NAME,
-    ]
+    out: list[Path] = [base_home / ".agents" / "skills" / LEGACY_SKILL_NAME]
+    for name in (SKILL_NAME, LEGACY_SKILL_NAME):
+        out.extend(
+            [
+                base_home / ".gemini" / "config" / "skills" / name,
+                base_home / ".claude" / "skills" / name,
+                base_home / ".codex" / "skills" / name,
+            ]
+        )
+    return out
 
 
 def _is_junction(path: Path) -> bool:
@@ -120,18 +127,54 @@ def _path_exists_any(path: Path) -> bool:
 
 
 def _is_managed_install(dest: Path) -> bool:
-    """Return True only for a directory this project installed (marker present)."""
+    """Return True only for a directory this project installed (marker or v0.2 signature)."""
+    for marker_name in (INSTALL_MARKER, LEGACY_INSTALL_MARKER):
+        try:
+            marker = dest / marker_name
+            if marker.is_file() and isinstance(json.loads(marker.read_text(encoding="utf-8")), dict):
+                return True
+        except (OSError, json.JSONDecodeError):
+            continue
+    # Recognize v0.2.0's markerless `literature-retrieval` skill copies (never matches user skills).
+    if dest.name == LEGACY_SKILL_NAME:
+        try:
+            skill_md = dest / "SKILL.md"
+            ref_md = dest / "references" / "cli-and-publishers.md"
+            if skill_md.is_file() and ref_md.is_file():
+                head = skill_md.read_text(encoding="utf-8", errors="ignore")[:2000]
+                if "litget" in head and ("Sichuan University" in head or "WebVPN" in head):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def ensure_managed_skill_up_to_date(home: Path | None = None) -> bool:
+    """Silently refresh the managed `.agents/skills/scu-litget` copy after `uv tool upgrade`."""
+    targets = default_global_skill_targets(home=home)
+    if not targets:
+        return False
+    dest = targets[0]
+    marker = dest / INSTALL_MARKER
+    if not marker.is_file():
+        return False
     try:
-        marker = dest / INSTALL_MARKER
-        return marker.is_file() and isinstance(json.loads(marker.read_text(encoding="utf-8")), dict)
+        meta = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(meta, dict) or meta.get("version") == __version__:
+        return False
+    try:
+        install_global_skill(home=home)
+        return True
+    except Exception:
         return False
 
 
 def _write_install_marker(dest: Path) -> None:
     try:
         (dest / INSTALL_MARKER).write_text(
-            json.dumps({"app": "scu-lit", "version": __version__, "installed_at": int(time.time())}, ensure_ascii=False),
+            json.dumps({"app": "scu-litget", "version": __version__, "installed_at": int(time.time())}, ensure_ascii=False),
             encoding="utf-8",
         )
     except OSError:
@@ -363,7 +406,7 @@ async def run_doctor(config: AppConfig, *, home: Path | None = None) -> dict[str
     return {
         "version": __version__,
         "python": sys.executable,
-        "litget_bin": shutil.which("litget"),
+        "scu_litget_bin": shutil.which("scu-litget"),
         "environment": env_info,
         "browser": browser_info,
         "config": config.public_dict(),

@@ -1,4 +1,4 @@
-"""Identifier normalization (DOI, PMID, PMCID, arXiv, PII, publisher URL) and safe filenames."""
+"""Identifier normalization (DOI, PMID, PMCID, PII, publisher URL) and safe filenames for scu_litget."""
 
 from __future__ import annotations
 
@@ -20,8 +20,7 @@ _PII_RE = re.compile(r"\b(S[0-9X]{16}|B[0-9X]{16})\b", re.IGNORECASE)
 
 def _clean_doi(raw_doi: str) -> str:
     doi = unquote(raw_doi).strip()
-    doi = doi.rstrip(".,;)]}>")
-    return doi
+    return doi.rstrip(".,;)]}>")
 
 
 def make_safe_slug(text: str, max_len: int = 80) -> str:
@@ -42,16 +41,21 @@ def normalize_pii(raw_pii: str) -> str:
 
 
 def parse_identifier(raw: str) -> ParsedIdentifier:
-    """Parse DOI, PMID, PMCID, arXiv ID, Elsevier PII, or article URL into a normalized object."""
+    """Parse DOI, PMID, PMCID, Elsevier PII, or publisher article URL for SCU retrieval."""
     text = raw.strip()
     if not text:
-        raise ValueError("Empty identifier")
+        raise ValueError("标识符不能为空。")
 
     # 1. URL forms
     if text.lower().startswith(("http://", "https://")):
         parsed = urlparse(text)
         host = parsed.netloc.lower()
         path = parsed.path or ""
+
+        if "arxiv.org" in host:
+            raise ValueError(
+                "`scu-litget` 专职处理需经四川大学机构通道（WebVPN / CARSI）获取的出版商文献，不处理 arXiv 公开预印本。"
+            )
 
         if "doi.org" in host:
             match = _DOI_RE.search(path)
@@ -92,19 +96,6 @@ def parse_identifier(raw: str) -> ParsedIdentifier:
                     slug=make_safe_slug(pmcid),
                 )
 
-        if "arxiv.org" in host:
-            m = re.search(r"/(?:abs|pdf|html)/([^/?#]+)", path)
-            if m:
-                arxiv_id = m.group(1).removesuffix(".pdf")
-                return ParsedIdentifier(
-                    kind="arxiv",
-                    raw=raw,
-                    value=arxiv_id,
-                    arxiv_id=arxiv_id,
-                    url=text,
-                    slug=make_safe_slug(f"arxiv_{arxiv_id}"),
-                )
-
         if "sciencedirect.com" in host:
             m = _PII_RE.search(path)
             if m:
@@ -120,6 +111,10 @@ def parse_identifier(raw: str) -> ParsedIdentifier:
 
         doi_in_url = _DOI_RE.search(unquote(text))
         doi = _clean_doi(doi_in_url.group(1)) if doi_in_url else None
+        if not doi and "nature.com" in host:
+            m_nat = re.match(r"^/articles/([A-Za-z0-9._-]+?)(?:\.pdf)?/?$", path)
+            if m_nat:
+                doi = f"10.1038/{m_nat.group(1)}"
         return ParsedIdentifier(
             kind="url",
             raw=raw,
@@ -135,6 +130,10 @@ def parse_identifier(raw: str) -> ParsedIdentifier:
         candidate = text[4:].strip()
         match = _DOI_RE.search(candidate)
         doi = _clean_doi(match.group(1) if match else candidate)
+        if doi.lower().startswith("10.48550/arxiv."):
+            raise ValueError(
+                "`scu-litget` 专职处理需经四川大学机构通道（WebVPN / CARSI）获取的出版商文献，不处理 arXiv 公开预印本。"
+            )
         return ParsedIdentifier(kind="doi", raw=raw, value=doi, doi=doi, slug=make_safe_slug(doi))
 
     m_pmc = _PMCID_RE.match(text)
@@ -155,18 +154,17 @@ def parse_identifier(raw: str) -> ParsedIdentifier:
 
     m_arxiv = _ARXIV_RE.match(text)
     if m_arxiv and not text.startswith("10."):
-        arxiv_id = m_arxiv.group(1)
-        return ParsedIdentifier(
-            kind="arxiv",
-            raw=raw,
-            value=arxiv_id,
-            arxiv_id=arxiv_id,
-            slug=make_safe_slug(f"arxiv_{arxiv_id}"),
+        raise ValueError(
+            "`scu-litget` 专职处理需经四川大学机构通道（WebVPN / CARSI）获取的出版商文献，不处理 arXiv 公开预印本。"
         )
 
     m_doi = _DOI_RE.search(text)
     if m_doi and text.lower().startswith("10."):
         doi = _clean_doi(m_doi.group(1))
+        if doi.lower().startswith("10.48550/arxiv."):
+            raise ValueError(
+                "`scu-litget` 专职处理需经四川大学机构通道（WebVPN / CARSI）获取的出版商文献，不处理 arXiv 公开预印本。"
+            )
         return ParsedIdentifier(kind="doi", raw=raw, value=doi, doi=doi, slug=make_safe_slug(doi))
 
     m_pii = _PII_RE.fullmatch(normalize_pii(text))
@@ -175,5 +173,5 @@ def parse_identifier(raw: str) -> ParsedIdentifier:
         return ParsedIdentifier(kind="pii", raw=raw, value=pii, pii=pii, slug=make_safe_slug(f"pii_{pii}"))
 
     raise ValueError(
-        f"Unrecognized identifier '{raw}'. Expected DOI, PMID, PMCID, arXiv ID, PII, or article URL."
+        f"无法识别标识符 '{raw}'；请输入出版商文献的 DOI、PMID、PMCID、Elsevier PII 或文章 URL。"
     )

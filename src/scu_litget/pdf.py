@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 import pymupdf4llm
+
+# Route PyMuPDF/pymupdf4llm parser notices to Python logging so CLI stdout stays pure JSON.
+try:
+    pymupdf.set_messages(pylogging=True)
+except Exception:
+    pass
 
 
 def validate_pdf_bytes(data: bytes) -> tuple[bool, int, str]:
@@ -72,7 +80,8 @@ def extract_markdown_from_pdf(
     total_pages = 0
 
     try:
-        chunks = pymupdf4llm.to_markdown(str(pdf_path), page_chunks=True)
+        with contextlib.redirect_stdout(sys.stderr):
+            chunks = pymupdf4llm.to_markdown(str(pdf_path), page_chunks=True)
         if isinstance(chunks, list) and chunks:
             total_pages = len(chunks)
             for idx, ch in enumerate(chunks, start=1):

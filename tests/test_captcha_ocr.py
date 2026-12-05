@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from scu_lit import captcha_ocr
+from scu_litget import captcha_ocr
 
 
 class _FakeEngine:

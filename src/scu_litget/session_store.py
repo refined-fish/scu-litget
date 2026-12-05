@@ -1,8 +1,4 @@
-"""Shared SCU session store (Playwright `storage_state.json` format) and HTTP client factories.
-
-The storage_state file is the single source of truth for cookies, so terminal login, the WebVPN
-helpers and the CloakBrowser context can share the same authenticated session.
-"""
+"""Shared SCU session store (`storage_state.json` + persisted IDaaS token) and HTTP clients."""
 
 from __future__ import annotations
 
@@ -54,6 +50,48 @@ def _write_session_check(config: AppConfig, *, state_mtime: int, alive: bool) ->
         pass
 
 
+# --------------------------------------------------------------------------- IDaaS token store
+
+
+def load_idaas_token(config: AppConfig) -> str | None:
+    path = config.idaas_token_path
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            tok = str(data.get("access_token") or "").strip()
+            return tok or None
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def save_idaas_token(config: AppConfig, token: str) -> None:
+    tok = (token or "").strip()
+    if not tok:
+        return
+    config.ensure_data_dir()
+    tmp = config.idaas_token_path.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(
+            json.dumps({"access_token": tok, "saved_at": int(time.time())}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        secure_data_file(tmp)
+        tmp.replace(config.idaas_token_path)
+        secure_data_file(config.idaas_token_path)
+    except OSError:
+        pass
+
+
+def clear_idaas_token(config: AppConfig) -> None:
+    try:
+        config.idaas_token_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 # --------------------------------------------------------------------------- storage_state I/O
 
 
@@ -96,7 +134,7 @@ def cookies_from_state(state: dict[str, Any] | None) -> httpx.Cookies:
             continue
         expires = c.get("expires")
         if isinstance(expires, (int, float)) and 0 < expires < time.time():
-            continue  # skip expired cookies
+            continue
         jar.set(name, str(c.get("value") or ""), domain=domain, path=str(c.get("path") or "/"))
     return jar
 
@@ -135,7 +173,7 @@ def merge_cookies_into_state(config: AppConfig, jar: httpx.Cookies) -> dict[str,
 
 
 def public_client(config: AppConfig, **kwargs: Any) -> httpx.AsyncClient:
-    """Plain HTTP client for public OA / metadata APIs (honours system proxy settings)."""
+    """Plain HTTP client for public metadata resolution APIs (honours system proxy settings)."""
     params: dict[str, Any] = {
         "timeout": config.http_timeout,
         "follow_redirects": True,
@@ -180,11 +218,7 @@ async def webvpn_session_alive(client: httpx.AsyncClient) -> bool:
 
 
 async def check_webvpn_session(config: AppConfig) -> bool:
-    """Quickly check the WebVPN session, with a short negative/positive cache.
-
-    A stale session is common and each CLI invocation would otherwise wait for the HTTP timeout.
-    The cache is keyed by the storage_state mtime and is cleared whenever the state is saved.
-    """
+    """Quickly check the WebVPN session, with a short negative/positive cache."""
     if not config.storage_state_path.is_file():
         return False
     try:
@@ -235,6 +269,8 @@ def save_site_list_cache(config: AppConfig, payload: Any) -> int:
 
 
 def load_site_list_cache(config: AppConfig) -> list[dict[str, Any]]:
+    if not config.storage_state_path.is_file() and not config.site_list_cache_path.is_file():
+        return []
     if not config.site_list_cache_path.is_file():
         return []
     try:

@@ -28,7 +28,7 @@ def is_remote_session() -> bool:
 
 def has_gui() -> bool:
     """Best-effort check whether a visible browser window can be shown to the current user."""
-    override = os.environ.get("LITGET_GUI", "").strip().lower()
+    override = (os.environ.get("SCU_LITGET_GUI") or os.environ.get("LITGET_GUI") or "").strip().lower()
     if override in ("0", "false", "no", "off"):
         return False
     if override in ("1", "true", "yes", "on"):

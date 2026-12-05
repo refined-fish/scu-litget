@@ -1,101 +1,42 @@
-# 认证、配置与冷启动设计
+# 统一身份认证、直连免二次验证与无损续期设计
 
-- 状态：已落地（2026-12-05）
+- 状态：已落地（2026-12-06）
 - 上层原则：`docs/PRINCIPLES.local.md`；整体架构：`docs/ARCHITECTURE.md`。
 
-## 1. 配置与凭据
+## 1. 为什么直连 `id.scu.edu.cn` 可免触发二次验证
 
-### 位置
+实测排查发现：
 
-| 内容 | Windows | Linux |
-| :--- | :--- | :--- |
-| 配置（含账号密码） | `%APPDATA%\scu-lit\config.json` | `~/.config/scu-lit/config.json` |
-| 会话/缓存/profile | `%LOCALAPPDATA%\scu-lit\` | `~/.local/share/scu-lit/` |
+- 校外请求 `https://webvpn.scu.edu.cn/api/access/auth/start` 时，WebVPN 返回的 `login_url` 会被改写为未登录态反代域名 `https://https-id-scu-edu-cn-443.webvpn.scu.edu.cn/...`。
+- 若经由该 WebVPN 反代域名调用 `rest_token` 与 `session/save`，统一身份认证（竹云 IDaaS）会因反代网关特征与域改写判定风险，导致 `session/save` 失败并强制跳转 `#/second/auth?twoFactoryTarget=USER_TWO_FACTORY` 要求短信二次验证。
+- **根治方案**（参考并实测对齐川大校园微服务直连协议）：
+  1. 将 `auth/start` 返回的 `login_url` 通过 `from_webvpn_url()` 还原为公网直连地址 `https://id.scu.edu.cn/enduser/api/application/plugin_cas_apereo/scdxplugin_cas_apereo/login?service=https://webvpn.scu.edu.cn/callback/cas/{external_id}`；
+  2. 全程直连公网 `https://id.scu.edu.cn` 获取验证码、SM2 公钥并提交显式字节体（携带 `Content-Length`）获取 `access_token`；
+  3. 向 `POST https://id.scu.edu.cn/api/bff/v1.2/commons/session/save` 发送空 JSON 对象 `b"{}"`（携带 `Authorization: Bearer <access_token>`），直接在 `id.scu.edu.cn` 域种下 `IDP_SEC_TOKEN`、`IDaaS_ID` 与 `JSESSIONID` 根 Cookie；
+  4. 逐跳跟随直连 CAS 地址（跨源自动剥离敏感请求头、转义 `Location` 字面空格），第 0 跳即返回 `302 -> https://webvpn.scu.edu.cn/callback/cas/...?ticket=ST-...`，**无需浏览器环境、无需短信二次验证即可签发 CAS 票据**。
 
-### 保存方式
-
-- 账号密码以**明文**保存在 `config.json`；项目所有者已确认接受暴露风险。
-- Windows 使用当前用户 ACL；Linux `chmod 600`。
-- 原子写入：临时文件 + `replace`。
-- 日志、JSON、异常、`doctor` 输出必须脱敏。
-- 环境变量优先于配置文件：
-  `LITGET_SCU_USERNAME`、`LITGET_SCU_PASSWORD`、`LITGET_CONFIG_DIR`、`LITGET_DATA_DIR`。
-
-## 2. 首次配置
-
-命令：`litget init`（安装器也会自动进入）。
-
-流程：
-
-1. 说明账号密码将保存在配置文件；
-2. 输入学工号；
-3. 输入密码并确认；
-4. 写入 `config.json`；
-5. 可选立即验证登录（可能触发 OCR/人工验证码）；
-6. 可跳过；跳过后下次启动再提醒。
-
-非交互式 Agent 调用不会阻塞初始化；需要凭据时会返回 `scu_auth_required`。
-
-## 3. 冷启动登录
+## 2. 四级无损会话恢复与自动登录体系
 
 ```text
-检查 storage_state.json
-  ├─ WebVPN 会话有效 → 复用
-  └─ 无效
-      ├─ 静默 SSO 续期（IdP 登录态仍有效）
-      └─ 交互式终端：使用 config.json 的账号密码
-          ├─ 获取 IDaaS 验证码
-          ├─ ddddocr 本地识别 → 提交
-          └─ 失败 → 交互式终端人工输入；无 TTY 返回错误
+请求需要 SCU 机构通道
+  ├─ [第 0 级] 检查 storage_state.json 中 WebVPN 会话存活（45 秒本地缓存） → 直接复用
+  ├─ [第 1 级] 直连 id.scu.edu.cn 携带现有根 Cookie 走 CAS 302 → 无损换票续期
+  ├─ [第 2 级] 使用持久化的 idaas_token.json 调 session/save(b"{}") 重种根 Cookie → CAS 换票续期
+  ├─ [第 3 级] 读取 config.json/环境变量账号密码 + 本地 ddddocr 识别图形验证码 → 直连免 2FA 自动登录
+  │            （交互式终端与 AI Agent 非交互后台调用均支持）
+  └─ [第 4 级] 人工兜底（仅交互式终端）：
+               ├─ OCR 未识别 → 终端 24-bit 彩色字符画人工输入验证码
+               └─ 极端风控要求 2FA → 终端发送短信验证码（支持重发与重试）或输入手机动态口令
 ```
 
-非交互式 Agent 调用在会话无效时不执行密码/OCR/2FA 流程，直接返回 `login_required`，提示用户先运行 `litget init`。
+## 3. 凭据存储与安全边界
 
-登录成功后：
-
-- IDaaS access token → CAS ticket → WebVPN `auth/finish`；
-- Cookie 合并写入 `storage_state.json`；
-- 后续请求复用，不重复登录。
-
-## 4. OCR
-
-- 依赖：`ddddocr==1.6.1`，本地运行，不联网。
-- 输入：IDaaS `one_time_login/captcha` 返回的 PNG。
-- 输出：4 位字符；失败/低置信度返回空。
-- OCR 失败自动换图重试；超过尝试次数或不可用则回退人工。
-- 验证码文本不写入日志、JSON 或配置。
-- 已知限制：OCR 不是 100% 准确；账号级 2FA/短信/人脸仍需人工。
-
-## 5. 会话状态
-
-| 文件 | 内容 |
-| :--- | :--- |
-| `config.json` | 账号、浏览器、网络、登录配置 |
-| `storage_state.json` | WebVPN/出版商 Cookie |
-| `browser/` | CloakBrowser 内核/ profile |
-| `logs/` | 脱敏日志 |
-| `installation.json` | 组件版本、CloakBrowser 内核信息、路径 |
-
-- 会话文件可删除以强制重新登录。
-- `litget auth logout` 清除会话；`--forget` 清除配置中的密码与初始化状态。
-
-## 6. 错误与冷却
-
-| 场景 | 原因码 | 处理 |
+| 文件 | 路径（Windows / Linux） | 内容与权限 |
 | :--- | :--- | :--- |
-| 需要登录 | `scu_auth_required` | 运行 `litget init` 或 `litget auth login` |
-| 非交互未登录 | `login_required` | 直接提示用户运行 `litget init` |
-| 验证码 | `captcha_required` | 终端人工输入，或检查 OCR 安装 |
-| 密码错误 | `invalid_credentials` | 更新配置；进入冷却避免锁号 |
-| 账号锁定 | `account_locked` | 用户前往 id.scu.edu.cn |
-| 二次认证 | `two_factor_required` | 工具暂不支持，需人工 |
-| 需改密 | `password_change_required` | 用户先改密 |
-| 并发登录 | `login_busy` | 稍后重试 |
+| `config.json` | `%APPDATA%\scu-litget\config.json` / `~/.config/scu-litget/config.json` | 学工号与明文密码（当前用户 ACL / `0600` 原子写入） |
+| `storage_state.json` | `%LOCALAPPDATA%\scu-litget\storage_state.json` / `~/.local/share/scu-litget/storage_state.json` | `id.scu.edu.cn`、`webvpn.scu.edu.cn` 与出版商 Cookie |
+| `idaas_token.json` | 同上数据目录 | IDaaS 短期 `access_token`（供免验证码无损续期，`logout`/`uninstall` 清除） |
 
-密码失败冷却默认 300 秒；显式 `litget auth login` 可绕过。
-
-## 7. 安全边界
-
-- 配置文件是敏感文件；不要提交、同步、共享或放入公开备份。
-- 卸载默认保留配置；`--purge` 才删除。
-- 任何自动更新/迁移不得把密码写入日志或远程服务。
+- 日志、标准输出 JSON、异常信息与 `scu-litget doctor` 全程脱敏，严禁回显密码、验证码、短信口令或令牌。
+- 密码校验失败记录 300 秒冷却（`auth_failure.json`），防止后台循环重试锁号；人工显式传入密码可立即重试。
+- 卸载（`scu-litget uninstall`）默认一并清除上述配置、凭据与会话（除非指定 `--keep-config`）。

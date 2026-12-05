@@ -1,8 +1,7 @@
 """First-run onboarding: collect and persist the SCU account in the user config file.
 
-The onboarding is skippable. It is triggered by the installer / `litget setup` and, if skipped,
-again on the next interactive `litget` invocation. Non-interactive Agent calls never block on it;
-they continue and let the normal auto-login path report a missing credential if needed.
+The onboarding is skippable. It is triggered by the installer / `scu-litget setup` and, if skipped,
+again on the next interactive `scu-litget` invocation. Non-interactive Agent calls never block on it.
 """
 
 from __future__ import annotations
@@ -123,20 +122,20 @@ async def _collect_credentials(config: AppConfig) -> tuple[str, str] | None:
     except EOFError:
         return None
     if not user:
-        _say("[litget] 未输入学工号，初始化未完成。")
+        _say("[scu-litget] 未输入学工号，初始化未完成。")
         return None
     while True:
         try:
             first = getpass.getpass("川大统一身份认证密码（输入不回显）: ", stream=sys.stderr)
             if not first:
-                _say("[litget] 未输入密码，初始化未完成。")
+                _say("[scu-litget] 未输入密码，初始化未完成。")
                 return None
             second = getpass.getpass("再输入一次密码确认: ", stream=sys.stderr)
         except (EOFError, KeyboardInterrupt):
             return None
         if first == second:
             return user, first
-        _say("[litget] 两次密码不一致，请重新输入。")
+        _say("[scu-litget] 两次密码不一致，请重新输入。")
 
 
 async def run_onboarding(
@@ -155,10 +154,10 @@ async def run_onboarding(
     config.ensure_config_dir()
     _say("")
     _say("=" * 68)
-    _say(" scu-lit 首次初始化")
-    _say(" 需要保存四川大学统一身份认证账号，之后调用 litget 时会自动登录。")
-    _say(f" 账号密码将写入配置文件（明文）：{config.config_path}")
-    _say(" 该文件仅当前用户可读；请勿提交、同步或分享。")
+    _say(" scu-litget 首次初始化")
+    _say(" 保存四川大学统一身份认证账号密码，后续调用将自动维护机构通道登录态。")
+    _say(f" 凭据将写入配置文件（明文，仅当前用户可读）：{config.config_path}")
+    _say(" 请勿将该文件提交、同步或分享。")
     _say("=" * 68)
     if allow_skip:
         try:
@@ -167,7 +166,7 @@ async def run_onboarding(
             choice = "s"
         if choice in ("s", "skip", "n", "no", "跳过"):
             mark_skipped(config)
-            _say("[litget] 已跳过；下次启动 litget 时会再次提醒。")
+            _say("[scu-litget] 已跳过；下次交互启动时会再次提醒。")
             return {"status": "skipped", **onboarding_status(config)}
 
     creds = await _collect_credentials(config)
@@ -179,28 +178,28 @@ async def run_onboarding(
         saved = config.save_credentials(username, password)
     except ConfigError as exc:
         saved = False
-        _say(f"[litget] 配置写入失败：{exc}")
+        _say(f"[scu-litget] 配置写入失败：{exc}")
     password = ""
 
     if not saved:
-        _say(f"[litget] 无法写入配置文件：{config.config_path}")
-        _say("[litget] 请检查目录权限；服务器环境可用 LITGET_SCU_USERNAME / LITGET_SCU_PASSWORD 注入。")
+        _say(f"[scu-litget] 无法写入配置文件：{config.config_path}")
+        _say("[scu-litget] 请检查目录权限；服务器环境可用 SCU_LITGET_USERNAME / SCU_LITGET_PASSWORD 注入。")
         mark_skipped(config)
         return {"status": "save_failed", **onboarding_status(config), "error": "config_write_failed"}
 
     mark_completed(config, reason="onboarding")
-    _say(f"[litget] 已保存账号 {mask_username(username)} 到 {config.config_path}。")
+    _say(f"[scu-litget] 已保存账号 {mask_username(username)} 到 {config.config_path}。")
 
     login_result: dict[str, Any] | None = None
     if login_now and is_interactive():
         try:
-            if _ask_yes_no("是否现在验证登录并建立会话？（可能需要输入图形验证码）", default=True):
-                login_result = await auth_login(config, reason_hint="正在验证川大账号并建立会话...")
+            if _ask_yes_no("是否现在验证登录并建立机构会话？", default=True):
+                login_result = await auth_login(config, reason_hint="正在验证川大账号并建立机构会话...")
         except ScuAuthRequiredError as exc:
-            _say(f"[litget] 首次验证登录未完成：{exc}")
-            _say("[litget] 账号已保存；之后运行 litget 时会自动尝试登录。")
-        except Exception as exc:  # onboarding must never crash the installer
-            _say(f"[litget] 首次验证登录出错（账号已保存）：{type(exc).__name__}: {exc}")
+            _say(f"[scu-litget] 首次验证登录未完成：{exc}")
+            _say("[scu-litget] 账号已保存；之后运行 scu-litget 时会自动尝试登录。")
+        except Exception as exc:
+            _say(f"[scu-litget] 首次验证登录出错（账号已保存）：{type(exc).__name__}: {exc}")
 
     return {
         "status": "completed",

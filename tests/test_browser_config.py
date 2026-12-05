@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from scu_lit import browser_auth, environment, session_store
-from scu_lit.config import AppConfig, mask_username
-from scu_lit.errors import (
+from scu_litget import browser_auth, environment, session_store
+from scu_litget.config import AppConfig, mask_username
+from scu_litget.errors import (
     BrowserUnavailableError,
     HumanVerificationRequiredError,
     ScuAuthRequiredError,
@@ -108,7 +108,7 @@ async def test_detect_challenge_gate_none_for_normal_page() -> None:
 async def test_ensure_no_gate_browser_waits_then_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from scu_lit import institutional
+    from scu_litget import institutional
 
     cfg = _cfg(tmp_path, challenge_wait_sec=0)
     gate = {"kind": "human_verification_required", "reason": "cloudflare_challenge", "message": "challenge"}
@@ -121,7 +121,7 @@ async def test_ensure_no_gate_browser_waits_then_raises(
 async def test_ensure_no_gate_browser_auth_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from scu_lit import institutional
+    from scu_litget import institutional
 
     cfg = _cfg(tmp_path, challenge_wait_sec=0)
     gate = {"kind": "scu_auth_required", "reason": "webvpn_login_redirect", "message": "login"}

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pymupdf
 
-from scu_lit.pdf import extract_markdown_from_pdf, validate_pdf_bytes, validate_pdf_file
+from scu_litget.pdf import extract_markdown_from_pdf, validate_pdf_bytes, validate_pdf_file
 
 
 def test_validate_pdf_rejects_html_and_accepts_real_pdf() -> None:

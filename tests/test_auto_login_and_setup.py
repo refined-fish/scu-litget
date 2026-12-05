@@ -8,12 +8,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from scu_lit import auth, cli
-from scu_lit.auth import run_with_scu_auth_retry
-from scu_lit.cli import build_parser
-from scu_lit.config import AppConfig
-from scu_lit.errors import ScuAuthRequiredError
-from scu_lit.setup_env import (
+from scu_litget import auth, cli
+from scu_litget.auth import run_with_scu_auth_retry
+from scu_litget.cli import build_parser
+from scu_litget.config import AppConfig
+from scu_litget.errors import ScuAuthRequiredError
+from scu_litget.setup_env import (
     SKILL_NAME,
     install_global_skill,
     locate_bundled_skill_dir,
@@ -29,8 +29,6 @@ def _make_test_config(tmp_path: Path, *, auto_login: bool = True) -> AppConfig:
         http_timeout=10.0,
         browser_timeout=15.0,
         login_timeout=30.0,
-        openalex_api_key="",
-        ncbi_api_key="",
         auto_login=auto_login,
     )
 
@@ -78,6 +76,24 @@ async def test_run_with_scu_auth_retry_noninteractive_requires_init(
     assert exc.value.reason == "login_required"
     mock_login.assert_not_awaited()
     sso.assert_not_awaited()
+
+
+async def test_run_with_scu_auth_retry_noninteractive_auto_logins_when_credentials_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_test_config(tmp_path, auto_login=True)
+    cfg.save_credentials("2024001", "secret-pw")
+    monkeypatch.setattr(auth, "is_interactive", lambda: False)
+    monkeypatch.setattr(auth, "check_webvpn_session", AsyncMock(return_value=False))
+    mock_login = AsyncMock(return_value={"authenticated": True, "method": "saved_credentials"})
+    monkeypatch.setattr(auth, "auth_login", mock_login)
+
+    async def op() -> str:
+        return "agent-pdf-ok"
+
+    result = await run_with_scu_auth_retry(op, cfg, headed=False, auto_login=True)
+    assert result == "agent-pdf-ok"
+    mock_login.assert_awaited_once()
 
 
 async def test_run_with_scu_auth_retry_recovers_midflight_expiry(
@@ -164,10 +180,27 @@ def test_install_and_uninstall_global_skill(tmp_path: Path) -> None:
     skill_dir = tmp_path / ".agents" / "skills" / SKILL_NAME
     assert (skill_dir / "SKILL.md").is_file()
     assert (skill_dir / "references" / "cli-and-publishers.md").is_file()
-    assert (skill_dir / ".scu-lit-install.json").is_file()
+    assert (skill_dir / ".scu-litget-install.json").is_file()
     assert not (tmp_path / ".gemini" / "config" / "skills" / SKILL_NAME).exists()
     assert not (tmp_path / ".claude" / "skills" / SKILL_NAME).exists()
     assert not (tmp_path / ".codex" / "skills" / SKILL_NAME).exists()
+
+    # Legacy `literature-retrieval` managed copy (including v0.2 markerless signature) is cleaned up on install.
+    legacy_dir = tmp_path / ".gemini" / "config" / "skills" / "literature-retrieval"
+    (legacy_dir / "references").mkdir(parents=True)
+    (legacy_dir / "SKILL.md").write_text("Use litget with Sichuan University WebVPN", encoding="utf-8")
+    (legacy_dir / "references" / "cli-and-publishers.md").write_text("# ref", encoding="utf-8")
+    install_global_skill(home=tmp_path)
+    assert not legacy_dir.exists()
+
+    # After `uv tool upgrade`, an older `.scu-litget-install.json` version triggers automatic refresh.
+    from scu_litget.setup_env import ensure_managed_skill_up_to_date
+
+    (skill_dir / ".scu-litget-install.json").write_text('{"app":"scu-litget","version":"0.4.0"}', encoding="utf-8")
+    (skill_dir / "SKILL.md").write_text("outdated", encoding="utf-8")
+    assert ensure_managed_skill_up_to_date(home=tmp_path) is True
+    assert "scu-litget" in (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    assert ensure_managed_skill_up_to_date(home=tmp_path) is False
 
     removed_res = uninstall_global_skill(home=tmp_path)
     assert len(removed_res["removed"]) == 1
@@ -209,7 +242,7 @@ def test_cli_parser_supports_new_commands_and_flags() -> None:
     assert args_uninstall.purge is True and args_uninstall.yes is True
 
 
-async def test_uninstall_default_keeps_credentials_and_purge_removes_them(
+async def test_uninstall_removes_credentials_by_default_and_keep_config_preserves_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _make_test_config(tmp_path)
@@ -221,14 +254,14 @@ async def test_uninstall_default_keeps_credentials_and_purge_removes_them(
     monkeypatch.setattr(cli.AppConfig, "load", classmethod(lambda cls: cfg))
     monkeypatch.setattr(cli, "uninstall_global_skill", lambda **kwargs: {"removed": []})
 
-    payload, code = await cli._cmd_uninstall(SimpleNamespace(purge=False, yes=True))
+    payload, code = await cli._cmd_uninstall(SimpleNamespace(keep_config=True, purge=False, yes=True))
     assert code == 0 and payload["ok"] is True
     assert cfg.config_path.is_file()
     assert cfg.credentials() is not None
     assert not cfg.browser_cache_dir.exists()
     assert cfg.browser_profile_dir.is_dir()
 
-    payload, code = await cli._cmd_uninstall(SimpleNamespace(purge=True, yes=True))
+    payload, code = await cli._cmd_uninstall(SimpleNamespace(keep_config=False, purge=False, yes=True))
     assert code == 0 and payload["ok"] is True
     assert not cfg.config_path.exists()
     assert not cfg.data_dir.exists()

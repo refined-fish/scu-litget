@@ -28,7 +28,36 @@ class HumanVerificationRequiredError(RuntimeError):
     `--headed` on a desktop or handle the target manually on a machine with a GUI.
     """
 
-    def __init__(self, message: str, *, url: str = "", reason: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        url: str = "",
+        reason: str = "",
+        http_status: int | None = None,
+        browser: str = "cloakbrowser-0.6.5",
+    ) -> None:
         super().__init__(message)
         self.url = url
         self.reason = reason
+        self.http_status = http_status
+        self.browser = browser
+
+
+class FetchFailedError(RuntimeError):
+    """Raised when retrieval fails without an auth or challenge gate, carrying diagnostic metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        url: str = "",
+        http_status: int | None = None,
+        challenge_type: str | None = None,
+        browser: str = "cloakbrowser-0.6.5",
+    ) -> None:
+        super().__init__(message)
+        self.url = url
+        self.http_status = http_status
+        self.challenge_type = challenge_type
+        self.browser = browser

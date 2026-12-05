@@ -1,4 +1,4 @@
-"""Structured data models and standard JSON response envelopes for scu_lit."""
+"""Structured data models and standard JSON response envelopes for scu_litget."""
 
 from __future__ import annotations
 
@@ -8,13 +8,12 @@ from typing import Any
 
 @dataclass(slots=True)
 class ParsedIdentifier:
-    kind: str  # doi | pmid | pmcid | arxiv | pii | url
+    kind: str  # doi | pmid | pmcid | pii | url
     raw: str
     value: str
     doi: str | None = None
     pmid: str | None = None
     pmcid: str | None = None
-    arxiv_id: str | None = None
     pii: str | None = None
     url: str | None = None
     slug: str = "paper"
@@ -33,7 +32,6 @@ class PaperMetadata:
     doi: str | None = None
     pmid: str | None = None
     pmcid: str | None = None
-    arxiv_id: str | None = None
     pii: str | None = None
     openalex_id: str | None = None
     landing_url: str | None = None
@@ -46,8 +44,8 @@ class PaperMetadata:
 
 @dataclass(slots=True)
 class AccessPlan:
-    recommended_tier: str  # arxiv_direct | scu_webvpn | scu_carsi | manual_assist
-    scu_channel: str  # arxiv | webvpn | carsi | unknown
+    recommended_tier: str  # scu_webvpn | scu_carsi | manual_assist
+    scu_channel: str  # webvpn | carsi | unknown
     webvpn_supported: bool | None = None
     webvpn_target_url: str | None = None
     carsi_target_url: str | None = None

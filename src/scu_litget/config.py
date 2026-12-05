@@ -1,8 +1,8 @@
-"""Configuration, paths, and persisted account credentials for scu_lit.
+"""Configuration, paths, and persisted account credentials for scu_litget.
 
-The target architecture uses a single JSON config file in the user config directory. It contains
-the SCU username/password (explicitly accepted risk), browser/network settings, and login options.
-Session cookies, browser profile, CloakBrowser kernel and logs live in a separate data directory.
+Uses a single JSON config file in the user config directory (`config.json`) containing the SCU
+username/password (explicitly accepted risk), browser/network settings, and login options. Session
+cookies, persisted IDaaS token, browser profile, CloakBrowser kernel and logs live in `data_dir`.
 """
 
 from __future__ import annotations
@@ -29,13 +29,18 @@ WEBVPN_AUTH_LIST_URL = f"{WEBVPN_BASE}/api/access/authentication/list"
 WEBVPN_NAV_CUSTOM_URL = f"{WEBVPN_BASE}/api/access/nav/custom"
 WEBVPN_NAV_SITES_URL = f"{WEBVPN_BASE}/api/access/nav/site-list"
 WEBVPN_AUTH_FINISH_URL = f"{WEBVPN_BASE}/api/access/auth/finish"
+WEBVPN_USER_INFO_URL = f"{WEBVPN_BASE}/api/access/user/info"
 WEBVPN_CAS_EXTERNAL_ID = "fNr3T4h3"
 WEBVPN_CAS_CALLBACK_URL = f"{WEBVPN_BASE}/callback/cas/{{external_id}}"
 
 SCU_ID_HOST = "id.scu.edu.cn"
+SCU_ID_BASE = f"https://{SCU_ID_HOST}"
 SCU_IDAAS_ENTERPRISE_ID = "scdx"
+SCU_IDAAS_CLIENT_ID = "1371cbeda563697537f28d99b4744a973uDKtgYqL5B"
 CARSI_DS_URL = "https://ds.carsi.edu.cn/ds/index.html"
 
+APP_DIR_NAME = "scu-litget"
+LEGACY_DIR_NAME = "scu-lit"
 CONFIG_VERSION = 1
 
 
@@ -64,29 +69,50 @@ class Credentials:
     source: str  # config | env
 
 
-# --------------------------------------------------------------------------- paths
+def _env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    return default
+
+
+def _migrate_legacy_dir(parent: Path) -> Path:
+    """Losslessly migrate legacy `scu-lit` user directory to `scu-litget` on first run."""
+    target = parent / APP_DIR_NAME
+    legacy = parent / LEGACY_DIR_NAME
+    if not target.exists() and legacy.is_dir():
+        try:
+            legacy.rename(target)
+        except OSError:
+            return legacy
+    return target
 
 
 def default_config_dir() -> Path:
-    custom = os.environ.get("LITGET_CONFIG_DIR", "").strip()
+    custom = _env_first("SCU_LITGET_CONFIG_DIR", "LITGET_CONFIG_DIR")
     if custom:
         return Path(custom).expanduser()
     if sys.platform == "win32":
         base = os.environ.get("APPDATA", "").strip()
-        return Path(base) / "scu-lit" if base else Path.home() / "AppData" / "Roaming" / "scu-lit"
+        parent = Path(base) if base else (Path.home() / "AppData" / "Roaming")
+        return _migrate_legacy_dir(parent)
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    return Path(xdg) / "scu-lit" if xdg else Path.home() / ".config" / "scu-lit"
+    parent = Path(xdg) if xdg else (Path.home() / ".config")
+    return _migrate_legacy_dir(parent)
 
 
 def default_data_dir() -> Path:
-    custom = os.environ.get("LITGET_DATA_DIR", "").strip()
+    custom = _env_first("SCU_LITGET_DATA_DIR", "LITGET_DATA_DIR")
     if custom:
         return Path(custom).expanduser()
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA", "").strip()
-        return Path(base) / "scu-lit" if base else Path.home() / "AppData" / "Local" / "scu-lit"
+        parent = Path(base) if base else (Path.home() / "AppData" / "Local")
+        return _migrate_legacy_dir(parent)
     xdg = os.environ.get("XDG_DATA_HOME", "").strip()
-    return Path(xdg) / "scu-lit" if xdg else Path.home() / ".local" / "share" / "scu-lit"
+    parent = Path(xdg) if xdg else (Path.home() / ".local" / "share")
+    return _migrate_legacy_dir(parent)
 
 
 def _secure_dir(path: Path) -> None:
@@ -105,7 +131,6 @@ def _secure_file(path: Path) -> None:
         except OSError:
             pass
         return
-    # Best-effort current-user ACL. The config may not be on NTFS; never fail the write because of it.
     user = os.environ.get("USERNAME", "").strip()
     domain = os.environ.get("USERDOMAIN", "").strip()
     if not user:
@@ -123,16 +148,12 @@ def _secure_file(path: Path) -> None:
 
 
 def secure_data_file(path: Path) -> None:
-    """Apply the same restrictive permissions to session/cache files."""
+    """Apply restrictive user-only permissions to session/token/cache files."""
     _secure_file(path)
 
 
-def _env_str(name: str, default: str = "") -> str:
-    return os.environ.get(name, "").strip() or default
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
+def _env_float(*names: str, default: float) -> float:
+    raw = _env_first(*names)
     if not raw:
         return default
     try:
@@ -142,8 +163,8 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def _env_nonneg_float(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
+def _env_nonneg_float(*names: str, default: float) -> float:
+    raw = _env_first(*names)
     if not raw:
         return default
     try:
@@ -151,20 +172,6 @@ def _env_nonneg_float(name: str, default: float) -> float:
         return value if value >= 0 else default
     except ValueError:
         return default
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return default
-    if raw in ("0", "false", "no", "off"):
-        return False
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    return default
-
-
-# --------------------------------------------------------------------------- config
 
 
 @dataclass(slots=True)
@@ -175,8 +182,6 @@ class AppConfig:
     http_timeout: float = 25.0
     browser_timeout: float = 45.0
     login_timeout: float = 300.0
-    openalex_api_key: str = ""
-    ncbi_api_key: str = ""
     auto_login: bool = True
     captcha_ocr: bool = True
     auth_failure_cooldown: float = 300.0
@@ -186,8 +191,6 @@ class AppConfig:
     password: str = ""
     credential_source: str = "none"
     config_error: str = ""
-
-    # ---- derived paths
 
     @property
     def config_path(self) -> Path:
@@ -204,6 +207,10 @@ class AppConfig:
     @property
     def storage_state_path(self) -> Path:
         return self.data_dir / "storage_state.json"
+
+    @property
+    def idaas_token_path(self) -> Path:
+        return self.data_dir / "idaas_token.json"
 
     @property
     def storage_lock_path(self) -> Path:
@@ -241,8 +248,6 @@ class AppConfig:
     def logs_dir(self) -> Path:
         return self.data_dir / "logs"
 
-    # ---- load/save
-
     @classmethod
     def load(cls, output_dir_override: str | Path | None = None) -> AppConfig:
         config_dir = default_config_dir()
@@ -263,8 +268,10 @@ class AppConfig:
         login = raw.get("login") if isinstance(raw.get("login"), dict) else {}
         account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
 
-        env_user = _env_str("LITGET_SCU_USERNAME")
-        env_pass = os.environ.get("LITGET_SCU_PASSWORD", "") if env_user else ""
+        env_user = _env_first("SCU_LITGET_USERNAME", "LITGET_SCU_USERNAME")
+        env_pass = ""
+        if env_user:
+            env_pass = os.environ.get("SCU_LITGET_PASSWORD") or os.environ.get("LITGET_SCU_PASSWORD") or ""
         if env_user and env_pass:
             username, password, source = env_user, env_pass, "env"
         else:
@@ -275,7 +282,7 @@ class AppConfig:
         out_dir = (
             Path(output_dir_override).expanduser()
             if output_dir_override is not None and str(output_dir_override).strip()
-            else Path(_env_str("LITGET_OUTPUT_DIR", "./downloads")).expanduser()
+            else Path(_env_first("SCU_LITGET_OUTPUT_DIR", "LITGET_OUTPUT_DIR", default="./downloads")).expanduser()
         )
         timeout = network.get("timeout_sec")
         try:
@@ -294,14 +301,14 @@ class AppConfig:
             config_dir=config_dir,
             data_dir=data_dir,
             default_output_dir=out_dir,
-            http_timeout=_env_float("LITGET_HTTP_TIMEOUT", http_timeout),
-            browser_timeout=_env_float("LITGET_BROWSER_TIMEOUT", 45.0),
-            login_timeout=_env_float("LITGET_LOGIN_TIMEOUT", 300.0),
-            openalex_api_key=_env_str("OPENALEX_API_KEY"),
-            ncbi_api_key=_env_str("NCBI_API_KEY"),
+            http_timeout=_env_float("SCU_LITGET_HTTP_TIMEOUT", "LITGET_HTTP_TIMEOUT", default=http_timeout),
+            browser_timeout=_env_float("SCU_LITGET_BROWSER_TIMEOUT", "LITGET_BROWSER_TIMEOUT", default=45.0),
+            login_timeout=_env_float("SCU_LITGET_LOGIN_TIMEOUT", "LITGET_LOGIN_TIMEOUT", default=300.0),
             auto_login=auto_login if isinstance(auto_login, bool) else True,
             captcha_ocr=captcha_ocr if isinstance(captcha_ocr, bool) else True,
-            auth_failure_cooldown=_env_nonneg_float("LITGET_AUTH_FAILURE_COOLDOWN", 300.0),
+            auth_failure_cooldown=_env_nonneg_float(
+                "SCU_LITGET_AUTH_FAILURE_COOLDOWN", "LITGET_AUTH_FAILURE_COOLDOWN", default=300.0
+            ),
             browser_headless=headless if isinstance(headless, bool) else True,
             challenge_wait_sec=max(0.0, challenge_wait),
             username=username,
@@ -340,8 +347,6 @@ class AppConfig:
 
     def ensure_config_dir(self) -> None:
         _secure_dir(self.config_dir)
-
-    # ---- credentials
 
     def credentials(self) -> Credentials | None:
         if self.username and self.password:

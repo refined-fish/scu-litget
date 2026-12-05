@@ -12,16 +12,21 @@ from urllib.parse import urlparse
 from .config import SCU_ID_HOST, WEBVPN_HOST
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_STYLE_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
+
+_CLOUDFLARE_WAF_BLOCK_MARKERS = (
+    "::cloudflare_error_",
+    "there was a problem providing the content you requested",
+    "attention required! | cloudflare",
+)
 
 _CLOUDFLARE_MARKERS = (
     "just a moment...",
-    "attention required! | cloudflare",
+    "请稍候",
     "/cdn-cgi/challenge-platform/",
     "cf-turnstile",
     "cf_chl_opt",
     "checking your browser before accessing",
-    "::cloudflare_error_",
-    "there was a problem providing the content you requested",
 )
 
 _CAPTCHA_MARKERS = (
@@ -46,7 +51,9 @@ def classify_gate_signals(url: str, title: str, html_text: str) -> dict[str, str
     """Classify a fetched page as anti-bot challenge, SCU login redirect, or normal (None)."""
     low_url = (url or "").lower()
     low_title = (title or "").lower()
-    low_html = (html_text or "")[:30000].lower()
+    # Publisher pages (e.g. Elsevier) can inline >800 KB of base64 @font-face CSS in <style> before <body>.
+    stripped_html = _STYLE_RE.sub(" ", html_text or "")
+    low_html = (stripped_html[:40000] + "\n" + stripped_html[-20000:]).lower() if len(stripped_html) > 60000 else stripped_html.lower()
 
     # 1. Anti-bot / CAPTCHA / Proof-of-Work challenges (highest priority)
     for marker in _CLOUDFLARE_MARKERS:
@@ -55,6 +62,13 @@ def classify_gate_signals(url: str, title: str, html_text: str) -> dict[str, str
                 "kind": "human_verification_required",
                 "reason": "cloudflare_challenge",
                 "message": "Target site presented a Cloudflare/Turnstile human verification challenge.",
+            }
+    for marker in _CLOUDFLARE_WAF_BLOCK_MARKERS:
+        if marker in low_title or marker in low_html or marker in low_url:
+            return {
+                "kind": "human_verification_required",
+                "reason": "cloudflare_waf_block",
+                "message": "Target site blocked automated access via Cloudflare WAF.",
             }
     for marker in _CAPTCHA_MARKERS:
         if marker in low_title or marker in low_html:

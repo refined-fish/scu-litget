@@ -7,9 +7,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from scu_lit import assets
-from scu_lit.config import AppConfig
-from scu_lit.models import AccessPlan, PaperMetadata
+from scu_litget import assets
+from scu_litget.config import AppConfig
+from scu_litget.models import AccessPlan, PaperMetadata
 
 
 def _cfg(tmp_path: Path) -> AppConfig:

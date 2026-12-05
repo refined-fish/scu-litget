@@ -1,10 +1,9 @@
-"""Cross-source metadata resolution, ID crosswalk, and SCU access planning."""
+"""Cross-source identifier resolution and SCU institutional routing (WebVPN / CARSI)."""
 
 from __future__ import annotations
 
 import asyncio
 import re
-import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote, urlparse
 
@@ -64,7 +63,9 @@ def _dedup_urls(urls: list[str | None]) -> list[str]:
     return out
 
 
-async def _fetch_json(client: httpx.AsyncClient, url: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+async def _fetch_json(
+    client: httpx.AsyncClient, url: str, params: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     try:
         resp = await client.get(url, params=params)
         if resp.status_code != 200:
@@ -75,29 +76,16 @@ async def _fetch_json(client: httpx.AsyncClient, url: str, params: dict[str, Any
         return None
 
 
-async def _query_openalex(
-    client: httpx.AsyncClient, parsed: ParsedIdentifier, config: AppConfig
-) -> dict[str, Any] | None:
-    params: dict[str, Any] = {}
-    if config.openalex_api_key:
-        params["api_key"] = config.openalex_api_key
-
+async def _query_openalex(client: httpx.AsyncClient, parsed: ParsedIdentifier) -> dict[str, Any] | None:
     if parsed.doi:
         url = f"https://api.openalex.org/works/doi:{quote(parsed.doi, safe='/')}"
-        return await _fetch_json(client, url, params or None)
+        return await _fetch_json(client, url)
     if parsed.pmid:
         url = f"https://api.openalex.org/works/pmid:{parsed.pmid}"
-        return await _fetch_json(client, url, params or None)
+        return await _fetch_json(client, url)
     if parsed.pmcid:
         num = parsed.pmcid.upper().removeprefix("PMC")
-        q_params = {**params, "filter": f"ids.pmcid:https://www.ncbi.nlm.nih.gov/pmc/articles/{num}", "per-page": 1}
-        res = await _fetch_json(client, "https://api.openalex.org/works", q_params)
-        results = (res or {}).get("results")
-        if isinstance(results, list) and results:
-            return results[0]
-    if parsed.arxiv_id:
-        base_arxiv = re.sub(r"v\d+$", "", parsed.arxiv_id)
-        q_params = {**params, "filter": f"ids.arxiv:https://arxiv.org/abs/{base_arxiv}", "per-page": 1}
+        q_params = {"filter": f"ids.pmcid:https://www.ncbi.nlm.nih.gov/pmc/articles/{num}", "per-page": 1}
         res = await _fetch_json(client, "https://api.openalex.org/works", q_params)
         results = (res or {}).get("results")
         if isinstance(results, list) and results:
@@ -147,40 +135,6 @@ async def _query_crossref(client: httpx.AsyncClient, doi: str) -> dict[str, Any]
     return msg if isinstance(msg, dict) else None
 
 
-async def _query_arxiv_api(client: httpx.AsyncClient, arxiv_id: str) -> dict[str, Any] | None:
-    try:
-        resp = await client.get(
-            "https://export.arxiv.org/api/query",
-            params={"id_list": arxiv_id},
-        )
-        if resp.status_code != 200:
-            return None
-        root = ET.fromstring(resp.text)
-        ns = {"atom": "http://www.w3.org/2005/Atom"}
-        entry = root.find("atom:entry", ns)
-        if entry is None:
-            return None
-        title = " ".join((entry.findtext("atom:title", default="", namespaces=ns)).split())
-        summary = " ".join((entry.findtext("atom:summary", default="", namespaces=ns)).split())
-        published = entry.findtext("atom:published", default="", namespaces=ns)
-        year = int(published[:4]) if len(published) >= 4 and published[:4].isdigit() else None
-        authors = [
-            " ".join((a.findtext("atom:name", default="", namespaces=ns)).split())
-            for a in entry.findall("atom:author", ns)
-        ]
-        doi_el = entry.find("{http://arxiv.org/schemas/atom}doi")
-        doi_val = doi_el.text.strip() if doi_el is not None and doi_el.text else None
-        return {
-            "title": title,
-            "abstract": summary,
-            "year": year,
-            "authors": [a for a in authors if a],
-            "doi": doi_val,
-        }
-    except (httpx.HTTPError, ET.ParseError):
-        return None
-
-
 async def _resolve_elsevier_pii(client: httpx.AsyncClient, doi: str) -> str | None:
     try:
         resp = await client.get(
@@ -224,13 +178,12 @@ def _extract_pii_from_crossref(cr: dict[str, Any] | None) -> str | None:
 
 
 async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedIdentifier, PaperMetadata, AccessPlan]:
-    """Resolve metadata and build an SCU routing plan (no OA full-text discovery)."""
+    """Resolve publisher landing metadata and build an SCU routing plan (WebVPN / CARSI)."""
     parsed = parse_identifier(raw_identifier)
     meta = PaperMetadata(
         doi=parsed.doi,
         pmid=parsed.pmid,
         pmcid=parsed.pmcid,
-        arxiv_id=parsed.arxiv_id,
         pii=parsed.pii,
         landing_url=parsed.url,
     )
@@ -238,7 +191,7 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
 
     async with public_client(config) as client:
         oa_data, epmc_data = await asyncio.gather(
-            _query_openalex(client, parsed, config),
+            _query_openalex(client, parsed),
             _query_epmc(client, parsed),
         )
 
@@ -256,8 +209,6 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
                 num = _strip_id_url(ids.get("pmcid"), r"(?:PMC|articles/)(\d+)")
                 if num:
                     meta.pmcid = f"PMC{num}"
-            if not meta.arxiv_id and ids.get("arxiv"):
-                meta.arxiv_id = _strip_id_url(ids.get("arxiv"), r"arxiv\.org/abs/(.+)$")
 
             authorships = oa_data.get("authorships") or []
             if isinstance(authorships, list):
@@ -312,9 +263,8 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         follow_tasks: list[Any] = [
             _query_ncbi_idconv(client, idconv_target) if idconv_target else asyncio.sleep(0),
             _query_crossref(client, meta.doi) if meta.doi else asyncio.sleep(0),
-            _query_arxiv_api(client, meta.arxiv_id) if meta.arxiv_id else asyncio.sleep(0),
         ]
-        idconv_res, cr_res, arxiv_res = await asyncio.gather(*follow_tasks)
+        idconv_res, cr_res = await asyncio.gather(*follow_tasks)
 
         if isinstance(idconv_res, dict):
             meta.sources.append("ncbi_idconv")
@@ -352,28 +302,6 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
             if cr_res.get("URL"):
                 primary_landing_candidates.append(cr_res.get("URL"))
 
-        if isinstance(arxiv_res, dict):
-            meta.sources.append("arxiv")
-            # For an arXiv identifier, prefer the canonical arXiv record over OpenAlex's
-            # proceedings/metadata landing page.
-            if parsed.kind == "arxiv":
-                meta.title = arxiv_res.get("title") or meta.title
-                meta.abstract = arxiv_res.get("abstract") or meta.abstract
-                meta.year = arxiv_res.get("year") or meta.year
-                meta.authors = arxiv_res.get("authors") or meta.authors
-                meta.journal = "arXiv"
-            else:
-                if not meta.title:
-                    meta.title = arxiv_res.get("title", "")
-                if not meta.abstract:
-                    meta.abstract = arxiv_res.get("abstract", "")
-                if not meta.year:
-                    meta.year = arxiv_res.get("year")
-                if not meta.authors:
-                    meta.authors = arxiv_res.get("authors", [])
-            if not meta.doi and arxiv_res.get("doi"):
-                meta.doi = arxiv_res["doi"]
-
         if meta.doi and meta.doi.lower().startswith(_DOI_PREFIX_ELSEVIER) and not meta.pii:
             meta.pii = await _resolve_elsevier_pii(client, meta.doi)
 
@@ -395,8 +323,8 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
             chosen_landing = deduped_primary[0]
         if not chosen_landing and meta.doi:
             chosen_landing = f"https://doi.org/{meta.doi}"
-        if parsed.kind == "arxiv" and parsed.arxiv_id:
-            chosen_landing = f"https://arxiv.org/abs/{parsed.arxiv_id}"
+        if not chosen_landing and parsed.url:
+            chosen_landing = parsed.url
 
         meta.landing_url = chosen_landing
         if chosen_landing:
@@ -419,12 +347,7 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         f"https://www.sciencedirect.com/science/article/pii/{meta.pii}" if meta.pii else meta.landing_url
     )
 
-    if parsed.kind == "arxiv" and meta.arxiv_id:
-        scu_channel = "arxiv"
-        webvpn_supported = None
-        carsi_target_url = None
-        notes.append("arXiv canonical record; use the arXiv landing page/PDF directly.")
-    elif probe_domain and probe_domain not in ("doi.org", "dx.doi.org"):
+    if probe_domain and probe_domain not in ("doi.org", "dx.doi.org"):
         webvpn_supported = await probe_webvpn_acl(
             probe_domain,
             cache_path=config.acl_cache_path,
@@ -443,9 +366,7 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         carsi_target_url = CARSI_DS_URL
 
     recommended_tier = (
-        "arxiv_direct"
-        if scu_channel == "arxiv"
-        else "scu_webvpn"
+        "scu_webvpn"
         if scu_channel == "webvpn"
         else "scu_carsi"
         if scu_channel == "carsi"
