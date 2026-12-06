@@ -54,7 +54,7 @@ if ($Local) {
         $Downloaded = $true
     } catch {
         Remove-Item -Force $TmpExe -ErrorAction SilentlyContinue
-        Write-Host "[scu-litget] 无法从 Release 直接拉取预编译二进制：$($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "[scu-litget] 尚未从 GitHub Releases 获取到预编译二进制（可能尚未推送 v1.0.0 标签触发 Release 构建）：$($_.Exception.Message)" -ForegroundColor Red
         exit 1
     }
 }
@@ -63,7 +63,8 @@ $env:Path = "$BinDir;$env:Path"
 Write-Host "[2/3] 正在注册入口环境变量、同步受管 Skill 并校验前置与私有依赖..." -ForegroundColor Cyan
 
 $InitArgs = @("init", "--install-self", "--browser", $Browser)
-$IsInteractive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+$InputRedirected = try { [Console]::IsInputRedirected } catch { $true }
+$IsInteractive = [Environment]::UserInteractive -and (-not $InputRedirected)
 if ($SkipInit -or -not $IsInteractive) {
     $InitArgs += "--skip"
 }

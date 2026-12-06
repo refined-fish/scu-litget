@@ -915,6 +915,14 @@ pub fn prompt_stderr(prompt: &str) -> Result<String, AppError> {
     Ok(line.trim().to_string())
 }
 
+/// Print password prompt via `stderr` (`WriteConsoleW` UTF-16 on Windows, avoiding `rpassword::prompt_password`'s
+/// raw UTF-8 `WriteFile("CONOUT$")` mojibake under GBK CP936 consoles) and read hidden input from TTY.
+fn prompt_hidden_password_stderr(prompt: &str) -> io::Result<String> {
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    rpassword::read_password()
+}
+
 pub fn read_password_from_stdin_or_tty(
     password_stdin: bool,
     prompt: &str,
@@ -937,7 +945,7 @@ pub fn read_password_from_stdin_or_tty(
         return Ok(pwd);
     }
     if is_interactive_tty() {
-        let pwd = rpassword::prompt_password(prompt)
+        let pwd = prompt_hidden_password_stderr(prompt)
             .map_err(|e| AppError::input(format!("读取交互密码失败：{e}")))?;
         if pwd.is_empty() {
             return Err(AppError::input("密码不能为空。"));
@@ -1472,7 +1480,7 @@ pub async fn perform_login(
                 });
             }
             eprintln!("[scu-litget] 学工号或密码错误。");
-            let retry_p = rpassword::prompt_password("请重新输入密码（直接回车放弃）: ")
+            let retry_p = prompt_hidden_password_stderr("请重新输入密码（直接回车放弃）: ")
                 .unwrap_or_default();
             if retry_p.is_empty() {
                 pwd.zeroize();

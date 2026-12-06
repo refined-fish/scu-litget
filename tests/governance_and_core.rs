@@ -602,6 +602,14 @@ fn test_plaintext_account_in_config_is_strictly_rejected() {
     let err = AppConfig::load(&paths).expect_err("plaintext account in config.json must be rejected");
     assert_eq!(err.exit_code(), 6);
     assert!(!repo_root().join("docs").join("dev").exists());
+
+    // Regression guard: never call `rpassword::prompt_password` directly (causes UTF-8 -> CP936 mojibake on Windows CONOUT$)
+    let auth_src = fs::read_to_string(repo_root().join("src").join("auth.rs")).unwrap();
+    let needle = ["rpassword", "::", "prompt_password("].concat();
+    assert!(
+        !auth_src.contains(&needle),
+        "must use stderr WriteConsoleW + rpassword::read_password() instead of prompt_password()"
+    );
 }
 
 #[test]
@@ -627,4 +635,102 @@ fn test_doctor_and_cache_commands_pure_json() {
     assert_eq!(cache_out.status.code(), Some(0));
     let v_cache: Value = serde_json::from_slice(&cache_out.stdout).expect("cache clean pure JSON");
     assert_eq!(v_cache["ok"], true);
+}
+
+#[test]
+fn test_l2_full_text_flag_and_l3_all_download_flags() {
+    let tmp = TempDir::new().unwrap();
+    let sandbox_root = tmp.path().join("full_and_all_sandbox");
+    let export_dir = tmp.path().join("exported_files");
+    let paths = RootPaths::from_root(sandbox_root.clone());
+    paths.ensure_base_dirs().unwrap();
+
+    // Seed L1 & L2 cache for a test DOI so `text --full -o` runs purely offline
+    let parsed = parse_identifier("10.1038/s41586-024-07487-w").unwrap();
+    let slug = canonical_slug(&parsed, None);
+    cache::save_l1(
+        &paths,
+        &CachedL1Record {
+            cached_at: 1000,
+            canonical_slug: slug.clone(),
+            parsed,
+            metadata: PaperMetadata {
+                title: "Full Flag Verification Paper".into(),
+                doi: Some("10.1038/s41586-024-07487-w".into()),
+                ..Default::default()
+            },
+            access_plan: AccessPlan {
+                scu_channel: "webvpn".into(),
+                webvpn_supported: true,
+                ..Default::default()
+            },
+        },
+        500,
+    )
+    .unwrap();
+
+    let full_body = format!(
+        "# Full Flag Verification Paper\n\n## Introduction\n\n{}\n\n## Conclusion\n\n{}",
+        "Intro content block. ".repeat(15),
+        "Conclusion content block. ".repeat(15)
+    );
+    cache::save_l2(
+        &paths,
+        &slug,
+        &full_body,
+        &CachedL2Meta {
+            cached_at: 1000,
+            source: "scu_webvpn_html".into(),
+            page_count: 0,
+            url: "https://www.nature.com/articles/s41586-024-07487-w".into(),
+            title: "Full Flag Verification Paper".into(),
+        },
+        500,
+    )
+    .unwrap();
+
+    // 1) `text --full -o <dir>` returns entire body inline (outline: false) and writes full `.md`
+    let text_out = Command::new(bin_exe())
+        .env("SCU_LITGET_HOME", &sandbox_root)
+        .args([
+            "text",
+            "10.1038/s41586-024-07487-w",
+            "--full",
+            "-o",
+            &export_dir.display().to_string(),
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(0));
+    let v_text: Value = serde_json::from_slice(&text_out.stdout).unwrap();
+    assert_eq!(v_text["data"]["render"]["outline"], false);
+    let returned_md = v_text["data"]["content"].as_str().unwrap();
+    assert!(returned_md.contains("## Introduction") && returned_md.contains("## Conclusion"));
+    assert!(export_dir.join(format!("{slug}.md")).is_file());
+
+    // 2) `assets --download` without selectors hints `--all`; `--all` + `--ids` rejects mixed filter
+    let bare_dl = Command::new(bin_exe())
+        .env("SCU_LITGET_HOME", &sandbox_root)
+        .args(["assets", "10.1038/s41586-024-07487-w", "--download", "--compact"])
+        .output()
+        .unwrap();
+    assert_eq!(bare_dl.status.code(), Some(1));
+    let v_bare: Value = serde_json::from_slice(&bare_dl.stdout).unwrap();
+    assert!(v_bare["error"]["hint"].as_str().unwrap().contains("--all"));
+
+    let conflict_dl = Command::new(bin_exe())
+        .env("SCU_LITGET_HOME", &sandbox_root)
+        .args([
+            "assets",
+            "10.1038/s41586-024-07487-w",
+            "--download",
+            "--all",
+            "--ids",
+            "fig-1",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict_dl.status.code(), Some(1));
 }

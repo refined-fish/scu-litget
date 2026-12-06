@@ -116,13 +116,17 @@ pub struct AssetsArgs {
     /// Concrete article URL, DOI, PMID, PMCID, or Elsevier PII
     pub identifier: String,
 
-    /// Probe available handles only (default when --download is omitted)
-    #[arg(long, conflicts_with = "download")]
+    /// Probe available handles only (default when --download / --all is omitted)
+    #[arg(long, conflicts_with_all = ["download", "all"])]
     pub probe: bool,
 
     /// Export matching handles into the target directory (-o)
     #[arg(long)]
     pub download: bool,
+
+    /// Export ALL probed assets (PDF, high-res figures, and supplements) into the target directory (-o)
+    #[arg(long)]
+    pub all: bool,
 
     /// Comma-separated asset handle IDs (e.g. "fig-1,supp-1,pdf-main")
     #[arg(long, visible_alias = "id")]

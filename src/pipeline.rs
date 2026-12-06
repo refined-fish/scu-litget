@@ -104,6 +104,11 @@ fn assets_next_commands(ident: &str, items: &[AssetItem]) -> Vec<String> {
             "scu-litget pdf \"{ident}\" -o ./downloads --compact"
         ));
     }
+    if items.len() > 1 {
+        cmds.push(format!(
+            "scu-litget assets \"{ident}\" --download --all -o ./downloads --compact"
+        ));
+    }
     cmds
 }
 
@@ -456,6 +461,7 @@ pub async fn execute_assets_l3(
     paths: &RootPaths,
     config: &AppConfig,
     download_mode: bool,
+    download_all: bool,
     ids_raw: Option<&str>,
     types_raw: Option<&str>,
     names_raw: Option<&str>,
@@ -469,10 +475,16 @@ pub async fn execute_assets_l3(
     let names = split_csv(names_raw);
     normalize_asset_types(&types)?;
 
-    if download_mode && ids.is_empty() && types.is_empty() && names.is_empty() {
+    if download_all && (!ids.is_empty() || !types.is_empty() || !names.is_empty()) {
+        return Err(AppError::input(
+            "`--all` 用于导出全部探测到的资产，不能与 `--ids`、`--types` 或 `--names` 筛选参数同时指定。",
+        ));
+    }
+
+    if download_mode && !download_all && ids.is_empty() && types.is_empty() && names.is_empty() {
         return Err(AppError::input_with_hint(
-            "L3 导出模式（`--download`）须指定需要导出的资产句柄（`--ids`）、类型（`--types`）或名称（`--names`）。",
-            "请先执行 `scu-litget assets \"<标识符>\" --compact` 获取句柄清单，再按 `--ids \"fig-1,supp-1\" -o ./downloads` 导出。",
+            "L3 导出模式（`--download`）须指定筛选条件（`--ids` / `--types` / `--names`），或使用 `--all` 导出全部资产。",
+            "按需导出示例：`scu-litget assets \"<标识符>\" --download --ids \"fig-1,supp-1\" -o ./downloads`；全部导出示例：`scu-litget assets \"<标识符>\" --download --all -o ./downloads`。",
         ));
     }
 

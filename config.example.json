@@ -1,5 +1,9 @@
 {
   "version": 1,
+  "default_output_dir": "./downloads",
+  "cache": {
+    "max_mb": 500
+  },
   "browser": {
     "headless": true,
     "challenge_wait_sec": 30.0,
@@ -13,8 +17,5 @@
     "captcha_ocr": true,
     "max_failures": 3,
     "base_cooldown_sec": 300
-  },
-  "cache": {
-    "max_mb": 500
   }
 }

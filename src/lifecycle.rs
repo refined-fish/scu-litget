@@ -658,15 +658,153 @@ pub async fn execute_doctor(paths: &RootPaths, config: &AppConfig) -> Result<Val
     ))
 }
 
+fn current_release_asset_name() -> Result<&'static str, AppError> {
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Ok("scu-litget-x86_64-pc-windows-msvc.exe")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Ok("scu-litget-x86_64-unknown-linux-gnu")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Ok("scu-litget-aarch64-unknown-linux-gnu")
+    } else {
+        Err(AppError::Environment {
+            kind: "environment_unavailable",
+            message: format!(
+                "当前平台 ({}/{}) 暂无预编译 Release 资产，请使用 `--local` 从源码更新。",
+                env::consts::OS,
+                env::consts::ARCH
+            ),
+            hint: None,
+            details: None,
+        })
+    }
+}
+
+async fn fetch_remote_release_binary(
+    paths: &RootPaths,
+) -> Result<(Option<PathBuf>, String, bool), AppError> {
+    let asset_name = current_release_asset_name()?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(format!("scu-litget/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| AppError::service(format!("初始化更新 HTTP 客户端失败：{e}")))?;
+
+    let api_url = "https://api.github.com/repos/refined-fish/scu-litget/releases/latest";
+    let resp = client
+        .get(api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| AppError::service(format!("查询远端 GitHub Release 失败：{e}")))?;
+
+    if resp.status().as_u16() == 404 {
+        return Err(AppError::Service {
+            message: "远端 GitHub 仓库尚未发布任何 Release 版本包。".to_string(),
+            hint: Some(
+                "首次发版请推送 `v1.0.0` 标签触发 Release 构建；本地源码开发可使用 `scu-litget upgrade --local .`。"
+                    .to_string(),
+            ),
+            diag: None,
+        });
+    }
+    if !resp.status().is_success() {
+        return Err(AppError::service(format!(
+            "GitHub Release 接口返回 HTTP {}。",
+            resp.status().as_u16()
+        )));
+    }
+
+    let rel: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::service(format!("解析 Release 元数据失败：{e}")))?;
+    let tag = rel
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let remote_ver = tag.trim_start_matches('v').to_string();
+    let local_ver = env!("CARGO_PKG_VERSION");
+
+    if remote_ver.is_empty() || remote_ver == local_ver {
+        return Ok((None, local_ver.to_string(), false));
+    }
+
+    let assets = rel
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::service("远端 Release 缺少构建产物列表。"))?;
+    let bin_url = assets
+        .iter()
+        .find(|a| a.get("name").and_then(Value::as_str) == Some(asset_name))
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            AppError::service(format!("远端 Release ({tag}) 中未找到平台资产 {asset_name}。"))
+        })?;
+
+    let sums_url = assets
+        .iter()
+        .find(|a| a.get("name").and_then(Value::as_str) == Some("SHA256SUMS.txt"))
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(Value::as_str);
+
+    eprintln!("[scu-litget] 发现新版本 {remote_ver}（当前 {local_ver}），正在下载预编译单二进制...");
+    let dl_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .user_agent(format!("scu-litget/{local_ver}"))
+        .build()
+        .map_err(|e| AppError::service(format!("创建下载客户端失败：{e}")))?;
+
+    let bin_bytes = dl_client
+        .get(bin_url)
+        .send()
+        .await
+        .map_err(|e| AppError::service(format!("下载新版本二进制失败：{e}")))?
+        .error_for_status()
+        .map_err(|e| AppError::service(format!("下载新版本二进制返回错误：{e}")))?
+        .bytes()
+        .await
+        .map_err(|e| AppError::service(format!("读取新版本二进制字节流失败：{e}")))?;
+
+    if let Some(s_url) = sums_url {
+        if let Ok(s_resp) = dl_client.get(s_url).send().await {
+            if let Ok(sums_txt) = s_resp.text().await {
+                let actual_sha = sha256_bytes(&bin_bytes);
+                for line in sums_txt.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 2 && parts[1].trim_start_matches('*') == asset_name {
+                        let expected_sha = parts[0].to_lowercase();
+                        if actual_sha != expected_sha {
+                            return Err(AppError::service(format!(
+                                "新版本二进制 SHA256 校验不匹配（期望 {expected_sha}，实际 {actual_sha}），已中止更新。"
+                            )));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    secure_dir(&paths.bin_dir())?;
+    let tmp_bin = paths.bin_dir().join(format!("scu-litget.upgrade.{}", std::process::id()));
+    write_atomic(&tmp_bin, &bin_bytes)?;
+    Ok((Some(tmp_bin), remote_ver, true))
+}
+
 pub async fn execute_upgrade(
     paths: &RootPaths,
     local_repo: Option<&str>,
     browser_mode: &str,
 ) -> Result<Value, AppError> {
     // Enforce 3.1 rule: if another `scu-litget` instance is currently running, prompt to wait until it finishes!
-    let _exclusive = paths.try_acquire_exclusive_upgrade_lock()?;
+    let exclusive = paths.try_acquire_exclusive_upgrade_lock()?;
 
     let mut binary_updated_from: Option<String> = None;
+    let mut target_version = env!("CARGO_PKG_VERSION").to_string();
+    let mut replaced_with_remote = false;
+
     if let Some(repo_dir_raw) = local_repo {
         let repo_dir = if repo_dir_raw.trim().is_empty() {
             env::current_dir()
@@ -700,6 +838,41 @@ pub async fn execute_upgrade(
         let built = repo_dir.join("target").join("release").join(bin_name);
         install_binary_and_path(paths, Some(&built), false)?;
         binary_updated_from = Some(built.display().to_string());
+    } else {
+        let (dl_opt, remote_ver, updated) = fetch_remote_release_binary(paths).await?;
+        target_version = remote_ver.clone();
+        if let Some(tmp_dl) = dl_opt {
+            let res = install_binary_and_path(paths, Some(&tmp_dl), false);
+            let _ = fs::remove_file(&tmp_dl);
+            res?;
+            binary_updated_from = Some(format!("github_release:v{remote_ver}"));
+            replaced_with_remote = updated;
+        }
+    }
+
+    if replaced_with_remote {
+        // Hand off component sync (`worker` + `SKILL.md` + `manifest.json`) to the newly installed binary!
+        drop(exclusive);
+        let new_exe = paths.main_binary_path();
+        let out = Command::new(&new_exe)
+            .args(["init", "--skip", "--browser", browser_mode, "--compact"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| AppError::service(format!("调用新版主程序完成组件同步失败：{e}")))?;
+        if !out.status.success() {
+            return Err(AppError::service("新版主程序已替换，但组件增量同步返回非零状态，请运行 `scu-litget init --skip` 检查。"));
+        }
+        let manifest = load_manifest(paths);
+        return Ok(make_ok(
+            json!({
+                "upgraded": true,
+                "binary_updated": true,
+                "version": target_version,
+                "binary_source": binary_updated_from,
+                "components": manifest.components,
+            }),
+            None,
+        ));
     }
 
     let skill_res = install_managed_skill(paths, None)?;
@@ -715,7 +888,8 @@ pub async fn execute_upgrade(
     Ok(make_ok(
         json!({
             "upgraded": true,
-            "version": env!("CARGO_PKG_VERSION"),
+            "binary_updated": binary_updated_from.is_some(),
+            "version": target_version,
             "binary_source": binary_updated_from,
             "skill": skill_res,
             "runtime": runtime_res,

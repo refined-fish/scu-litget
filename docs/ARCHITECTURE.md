@@ -105,8 +105,8 @@
 ### 4.4 文献三层渐进披露管线
 基于归一化 `canonical_slug`（DOI > PII > PMCID > PMID > URL 摘要）在 `<ROOT>/cache/<slug>/` 构建幂等缓存：
 - **L1（`scu-litget info <id>`）**：纯 Rust 并发聚合 OpenAlex / Europe PMC / NCBI IDConv / Crossref 与通道路由判定，写入并读取 `meta.json`，返回题录摘要、可获取资源概览（通道类型、本地 L2/L3 缓存命中态、已知标识符完备度）与后续 `next_commands` 路由指引。
-- **L2（`scu-litget text <id>`）**：缓存完整结构化全文至 `fulltext.md`（优先提取出版商正文 DOM 章节，不足时自动提取 PDF 页面锚点 Markdown 并立即清理临时 PDF）；Rust 从缓存构建嵌套章节大纲与 1-based 行号区间，默认返回大纲，支持 `--lines START:END`、`--sections "..."` 子树合并切片或 `--full` 读取（可选 `-o <dir>` 导出文件）。
-- **L3（`scu-litget assets <id>` / `scu-litget pdf <id>`）**：探测模式仅将原版 PDF（`pdf-main`）、高清图表（`fig-*`/`ext-fig-*`）与补充材料（`supp-*`）稳定句柄清单缓存至 `assets_manifest.json`（**不缓存二进制文件**）；下载模式强制校验目标路径边界安全（防 `..` 路径穿越），按指定句柄流式验证并落盘至目标目录。
+- **L2（`scu-litget text <id>`）**：缓存完整结构化全文至 `fulltext.md`（优先提取出版商正文 DOM 章节，不足时自动提取 PDF 页面锚点 Markdown 并立即清理临时 PDF）；Rust 从缓存构建嵌套章节大纲与 1-based 行号区间，默认返回大纲，支持 `--lines START:END`、`--sections "..."` 子树合并切片或 `--full` 整篇全文读取（可选 `-o <dir>` 同步导出 Markdown 文件）。
+- **L3（`scu-litget assets <id>` / `scu-litget pdf <id>`）**：探测模式仅将原版 PDF（`pdf-main`）、高清图表（`fig-*`/`ext-fig-*`）与补充材料（`supp-*`）稳定句柄清单缓存至 `assets_manifest.json`（**不缓存二进制文件**）；下载模式强制校验目标路径边界安全（防 `..` 路径穿越），支持按指定句柄（`--ids`）、类别（`--types`）、名称（`--names`）选择导出或通过 `--download --all` 全量导出至目标目录。
 
 ---
 
