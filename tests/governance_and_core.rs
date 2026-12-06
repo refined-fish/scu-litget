@@ -5,7 +5,7 @@ use scu_litget::{
     cache::{self, CachedL1Record, CachedL2Meta},
     config::{load_credentials, save_encrypted_credentials, AppConfig, CredentialStatus},
     identifiers::{canonical_slug, parse_identifier, resolve_safe_export_path},
-    lifecycle::{install_managed_skill, load_manifest},
+    lifecycle::{extract_release_tag_from_location, install_managed_skill, load_manifest},
     markdown::{build_markdown_toc, render_markdown_document_view, validate_clean_markdown},
     metadata::reconstruct_openalex_abstract,
     models::{
@@ -683,4 +683,18 @@ fn test_l2_full_text_flag_and_l3_all_download_flags() {
         .output()
         .unwrap();
     assert_eq!(conflict_dl.status.code(), Some(1));
+
+    // 3) Verify GitHub 302 Location tag parser (immune to API 403 rate limit)
+    assert_eq!(
+        extract_release_tag_from_location("https://github.com/refined-fish/scu-litget/releases/tag/v1.0.1"),
+        Some("v1.0.1".to_string())
+    );
+    assert_eq!(
+        extract_release_tag_from_location("/refined-fish/scu-litget/releases/tag/v1.0.1?foo=bar"),
+        Some("v1.0.1".to_string())
+    );
+    assert_eq!(
+        extract_release_tag_from_location("https://github.com/refined-fish/scu-litget/releases"),
+        None
+    );
 }

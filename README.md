@@ -295,8 +295,8 @@ scu-litget uninstall-skill [--skill-dir <DIR>] [--compact]   # 移除已记录�
 #### （5）`scu-litget upgrade`（别名 `update`）—— 增量自更新
 
 ```powershell
-scu-litget upgrade [--browser install|skip] [--compact]          # 从远端 GitHub Releases 检查并校验 SHA256 在线升级
-scu-litget upgrade --local [REPO_DIR] [--browser install|skip]   # 从本地源码仓库编译（默认当前目录）并增量更新本机安装
+scu-litget upgrade [--force] [--browser install|skip] [--compact]  # 从远端 GitHub Releases 校验 SHA256 在线升级（--force 强制重拉同版本包）
+scu-litget upgrade --local [REPO_DIR] [--browser install|skip]     # 从本地源码仓库编译（默认当前目录）并增量更新本机安装
 ```
 > 若检测到另一个 `scu-litget` 进程正在运行，程序会返回 `runtime_busy`（退出码 `4`）提示等待当前任务结束后再更新。
 

@@ -1,6 +1,6 @@
 [package]
 name = "scu-litget"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Sichuan University (SCU) institutional literature retrieval CLI & AI Agent skill (WebVPN/CARSI)."
 license = "MIT"

@@ -265,6 +265,10 @@ pub struct UpgradeArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub local: Option<String>,
 
+    /// Force re-downloading and replacing the remote binary even if the version matches
+    #[arg(long)]
+    pub force: bool,
+
     /// Browser kernel verification mode: install (default) or skip
     #[arg(long, default_value = "install", value_parser = ["install", "skip"])]
     pub browser: String,

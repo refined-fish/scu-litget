@@ -131,7 +131,9 @@ async fn run_command(paths: &RootPaths, cmd: Commands) -> Result<Value, AppError
             .await
         }
 
-        Commands::Upgrade(args) => execute_upgrade(paths, args.local.as_deref(), &args.browser).await,
+        Commands::Upgrade(args) => {
+            execute_upgrade(paths, args.local.as_deref(), args.force, &args.browser).await
+        }
 
         Commands::Doctor => {
             let cfg = AppConfig::load(paths)?;
