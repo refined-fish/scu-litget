@@ -330,6 +330,11 @@ pub fn resolve_safe_export_path(target_dir: &Path, raw_filename: &str) -> Result
     if raw_filename.contains('\0') || target_dir.to_string_lossy().contains('\0') {
         return Err(AppError::input("导出路径包含非法空字节。"));
     }
+    if raw_filename.contains('/') || raw_filename.contains('\\') || raw_filename.contains("..") {
+        return Err(AppError::input(format!(
+            "拒绝越界导出文件名 '{raw_filename}'：不允许包含路径分隔符或上级目录标记。"
+        )));
+    }
     for comp in Path::new(raw_filename).components() {
         if matches!(
             comp,
