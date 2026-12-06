@@ -49,6 +49,7 @@ class AccessPlan:
     webvpn_supported: bool | None = None
     webvpn_target_url: str | None = None
     carsi_target_url: str | None = None
+    carsi_sso_url: str | None = None
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:

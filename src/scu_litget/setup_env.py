@@ -30,7 +30,13 @@ SKILL_NAME = "scu-litget"
 LEGACY_SKILL_NAME = "literature-retrieval"
 INSTALL_MARKER = ".scu-litget-install.json"
 LEGACY_INSTALL_MARKER = ".scu-lit-install.json"
-DEFAULT_INSTALL_SPEC = "git+https://github.com/refined-fish/scu-lit.git"
+DEFAULT_INSTALL_SPEC = "git+https://github.com/refined-fish/scu-litget.git"
+_LEGACY_GIT_SPECS = frozenset(
+    {
+        "git+https://github.com/refined-fish/scu-lit.git",
+        "git+https://github.com/refined-fish/scu-lit",
+    }
+)
 
 
 def _package_version(name: str) -> str | None:
@@ -560,6 +566,8 @@ def resolve_update_target(
         git_spec = git_raw.strip()
         if not git_spec.startswith("git+"):
             git_spec = f"git+{git_spec}"
+        if git_spec.rstrip("/") in _LEGACY_GIT_SPECS:
+            git_spec = DEFAULT_INSTALL_SPEC
         return [git_spec], {
             "source": git_spec,
             "editable": False,

@@ -45,7 +45,7 @@ if [ "$LOCAL" -eq 1 ]; then
   REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   INSTALL_ARGS=(--python 3.12 --force --editable "$REPO_ROOT")
 else
-  INSTALL_ARGS=(--python 3.12 --force "git+https://github.com/refined-fish/scu-lit.git")
+  INSTALL_ARGS=(--python 3.12 --force "git+https://github.com/refined-fish/scu-litget.git")
 fi
 
 echo "[1/3] Installing scu-litget CLI via uv..."

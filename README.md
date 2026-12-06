@@ -16,16 +16,16 @@
 
 ```powershell
 # Windows PowerShell
-irm https://raw.githubusercontent.com/refined-fish/scu-lit/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/refined-fish/scu-litget/main/scripts/install.ps1 | iex
 
 # Linux
-curl -LsSf https://raw.githubusercontent.com/refined-fish/scu-lit/main/scripts/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/refined-fish/scu-litget/main/scripts/install.sh | bash
 ```
 
 **已有 `uv` 环境分步安装**
 
 ```powershell
-uv tool install --python 3.12 git+https://github.com/refined-fish/scu-lit.git
+uv tool install --python 3.12 git+https://github.com/refined-fish/scu-litget.git
 scu-litget setup
 ```
 

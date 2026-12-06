@@ -22,6 +22,7 @@ from .auth import (
     ensure_scu_session,
     run_with_scu_auth_retry,
 )
+from .carsi import build_carsi_wayfless_url, mark_carsi_domain_bound
 from .config import CARSI_DS_URL, AppConfig, ConfigError
 from .environment import (
     cloakbrowser_install_command,
@@ -441,6 +442,7 @@ async def _cmd_uninstall(args: argparse.Namespace) -> tuple[dict[str, Any], int]
             config.idaas_token_path,
             config.site_list_cache_path,
             config.acl_cache_path,
+            config.carsi_state_path,
             config.session_check_path,
             config.device_id_path,
             config.onboarding_path,
@@ -504,7 +506,8 @@ async def _cmd_open(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         ), 4
     _, meta, plan = await resolve_paper(args.identifier, config)
     if args.carsi:
-        target = meta.landing_url or (f"https://doi.org/{meta.doi}" if meta.doi else CARSI_DS_URL)
+        raw_target = meta.landing_url or (f"https://doi.org/{meta.doi}" if meta.doi else CARSI_DS_URL)
+        target = plan.carsi_sso_url or build_carsi_wayfless_url(raw_target) or raw_target
         channel_used = "carsi"
     elif args.webvpn:
         raw_target = (
@@ -517,7 +520,12 @@ async def _cmd_open(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     else:
         from .institutional import build_institutional_target_url
 
-        target = build_institutional_target_url(meta, plan)
+        raw_target = build_institutional_target_url(meta, plan)
+        target = (
+            (plan.carsi_sso_url or build_carsi_wayfless_url(raw_target) or raw_target)
+            if plan.scu_channel == "carsi"
+            else raw_target
+        )
         channel_used = plan.scu_channel
 
     from .browser_auth import open_browser_context
@@ -526,6 +534,9 @@ async def _cmd_open(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         await page.goto(target, wait_until="domcontentloaded", timeout=int(config.browser_timeout * 1000))
         while context.pages:
             await asyncio.sleep(0.5)
+
+    if channel_used == "carsi" and meta.publisher_domain:
+        mark_carsi_domain_bound(config, meta.publisher_domain)
 
     return make_ok(
         {

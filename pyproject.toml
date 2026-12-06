@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "scu-litget"
-version = "0.6.1"
+version = "0.7.0"
 description = "Sichuan University (SCU) institutional literature retrieval CLI & AI Agent skill (WebVPN/CARSI, CloakBrowser 0.6.5, direct IDaaS login)."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -26,9 +26,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/refined-fish/scu-lit"
-Repository = "https://github.com/refined-fish/scu-lit"
-Issues = "https://github.com/refined-fish/scu-lit/issues"
+Homepage = "https://github.com/refined-fish/scu-litget"
+Repository = "https://github.com/refined-fish/scu-litget"
+Issues = "https://github.com/refined-fish/scu-litget/issues"
 
 [dependency-groups]
 dev = [

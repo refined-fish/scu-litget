@@ -87,7 +87,12 @@ def classify_gate_signals(url: str, title: str, html_text: str) -> dict[str, str
             "message": "SCU WebVPN session is missing or expired.",
         }
     if parsed_host == SCU_ID_HOST or "https-id-scu-edu-cn" in parsed_host:
-        if "/login" in low_url or "one_time_login" in low_html:
+        if (
+            "/login" in low_url
+            or "one_time_login" in low_html
+            or '"code":"827"' in low_html
+            or "browser mismatch" in low_html
+        ):
             return {
                 "kind": "scu_auth_required",
                 "reason": "scu_idaas_login_redirect",

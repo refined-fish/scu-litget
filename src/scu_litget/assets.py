@@ -15,9 +15,8 @@ from .config import AppConfig
 from .identifiers import make_safe_slug
 from .institutional import (
     EngineFailure,
-    build_institutional_target_url,
-    ensure_no_gate_browser,
     fetch_institutional_html,
+    navigate_institutional_target,
 )
 from .models import AccessPlan, AssetItem, PaperMetadata
 
@@ -289,12 +288,9 @@ async def download_assets(
             nonlocal downloaded, failed
             from .browser_auth import open_browser_context
 
-            target_url = build_institutional_target_url(meta, plan)
             timeout_ms = int(config.browser_timeout * 1000)
             async with open_browser_context(config, headed=headed) as (context, page):
-                await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                await page.wait_for_timeout(1200)
-                await ensure_no_gate_browser(page, headed=headed, config=config)
+                await navigate_institutional_target(page, meta, plan, config, headed=headed)
                 downloaded, failed = await _fetch_selected_in_context(
                     context, page.url, selected, out_dir, timeout_ms
                 )
@@ -343,13 +339,11 @@ async def probe_and_download_assets(
         nonlocal probed, selected, downloaded, failed
         from .browser_auth import open_browser_context
 
-        target_url = build_institutional_target_url(meta, plan)
         timeout_ms = int(config.browser_timeout * 1000)
         async with open_browser_context(config, headed=headed) as (context, page):
-            nav_resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-            status = getattr(nav_resp, "status", None) if nav_resp is not None else None
-            await page.wait_for_timeout(1500)
-            await ensure_no_gate_browser(page, headed=headed, config=config, http_status=status)
+            _, status, _ = await navigate_institutional_target(
+                page, meta, plan, config, headed=headed
+            )
             if status and status >= 400:
                 raise EngineFailure(
                     f"article page returned HTTP {status} at {page.url}",

@@ -15,11 +15,28 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-)
+def _default_browser_ua() -> str:
+    """Match CloakBrowser 0.6.5 (Chromium 146) reduced UA so SCU IDaaS tokens never trigger code 827."""
+    if sys.platform == "win32":
+        return (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/146.0.0.0 Safari/537.36"
+        )
+    if sys.platform == "darwin":
+        return (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/146.0.0.0 Safari/537.36"
+        )
+    return (
+        "Mozilla/5.0 (X11; Linux x86_64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/146.0.0.0 Safari/537.36"
+    )
+
+
+DEFAULT_UA = _default_browser_ua()
 
 WEBVPN_HOST = "webvpn.scu.edu.cn"
 WEBVPN_BASE = f"https://{WEBVPN_HOST}"
@@ -37,6 +54,8 @@ SCU_ID_HOST = "id.scu.edu.cn"
 SCU_ID_BASE = f"https://{SCU_ID_HOST}"
 SCU_IDAAS_ENTERPRISE_ID = "scdx"
 SCU_IDAAS_CLIENT_ID = "1371cbeda563697537f28d99b4744a973uDKtgYqL5B"
+SCU_SHIB_IDP_HOST = "idp.scu.edu.cn"
+SCU_CARSI_ENTITY_ID = f"https://{SCU_SHIB_IDP_HOST}/idp/shibboleth"
 CARSI_DS_URL = "https://ds.carsi.edu.cn/ds/index.html"
 
 APP_DIR_NAME = "scu-litget"
@@ -231,6 +250,10 @@ class AppConfig:
     @property
     def acl_cache_path(self) -> Path:
         return self.data_dir / "acl_cache.json"
+
+    @property
+    def carsi_state_path(self) -> Path:
+        return self.data_dir / "carsi_bound.json"
 
     @property
     def device_id_path(self) -> Path:

@@ -9,6 +9,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
+from .carsi import build_carsi_wayfless_url
 from .config import CARSI_DS_URL, AppConfig
 from .identifiers import normalize_pii, parse_identifier
 from .models import AccessPlan, PaperMetadata, ParsedIdentifier
@@ -347,6 +348,8 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         f"https://www.sciencedirect.com/science/article/pii/{meta.pii}" if meta.pii else meta.landing_url
     )
 
+    carsi_sso_url = build_carsi_wayfless_url(carsi_target_url) if carsi_target_url != CARSI_DS_URL else None
+
     if probe_domain and probe_domain not in ("doi.org", "dx.doi.org"):
         webvpn_supported = await probe_webvpn_acl(
             probe_domain,
@@ -358,9 +361,14 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
             webvpn_target_url = to_webvpn_url(target_for_vpn)
         else:
             scu_channel = "carsi"
-            notes.append(
-                f"Domain '{probe_domain}' is not directly whitelisted on SCU WebVPN; use CARSI/library portal."
-            )
+            if carsi_sso_url:
+                notes.append(
+                    f"Domain '{probe_domain}' is outside SCU WebVPN whitelist; routed via targeted SCU CARSI SSO."
+                )
+            else:
+                notes.append(
+                    f"Domain '{probe_domain}' is not directly whitelisted on SCU WebVPN; use CARSI/library portal."
+                )
     elif meta.doi:
         scu_channel = "carsi"
         carsi_target_url = CARSI_DS_URL
@@ -378,6 +386,7 @@ async def resolve_paper(raw_identifier: str, config: AppConfig) -> tuple[ParsedI
         webvpn_supported=webvpn_supported,
         webvpn_target_url=webvpn_target_url,
         carsi_target_url=carsi_target_url,
+        carsi_sso_url=carsi_sso_url,
         notes=notes,
     )
     return parsed, meta, plan

@@ -46,7 +46,7 @@
         ▼
 [webvpn] 机构通道路由
   ├─ WebVPN 白名单：WebVPN v2 域名转写 / Elsevier PII -> ScienceDirect / Nature -> SpringerLink
-  └─ CARSI：非白名单出版商机构登录（必要时 `scu-litget open --carsi` 首次人工绑定）
+  └─ CARSI：非白名单出版商机构登录（主流顶刊走 Shibboleth WAYFless 自动直跳绑定；长尾站点必要时 `scu-litget open --carsi` 人工绑定）
         │
         ▼
 [auth / terminal_auth] 分级无感认证（支持终端交互与 Agent 非交互后台）
@@ -80,7 +80,7 @@
 | `terminal_auth.py` / `sm2.py` | 直连 `id.scu.edu.cn` SM2 登录、`b"{}"` 会话绑定、跨源安全重定向跟随、无损续期及短信/OTP 兜底 |
 | `auth.py` | 会话状态机、文件锁防并发登录、密码错误 300s 冷却保护、中途过期自动重登重试 |
 | `session_store.py` | `storage_state.json` Cookie 合并与 `idaas_token.json` 令牌持久化 |
-| `webvpn.py` | 川大 WebVPN v2 主机名编解码与白名单 ACL 缓存探测 |
+| `webvpn.py` / `carsi.py` | 川大 WebVPN v2 主机名编解码与白名单 ACL 缓存探测；主流顶刊 CARSI（`idp.scu.edu.cn` Shibboleth WAYFless）定点自动绑定与属性同意处理 |
 | `identifiers.py` / `metadata.py` | 标识符解析归一化、跨标识规范缓存键（`canonical_slug`）与出版商落地页/PII 定位 |
 | `browser_auth.py` / `gates.py` | CloakBrowser `0.6.5` 持久上下文（禁用自动更新提示、互斥会话锁冲突识别）、反爬挑战与登录门禁分类检测 |
 | `institutional.py` | 机构通道 PDF 多策略获取（含中间页跳转解析与本地校验缓存复用）及 HTML/PDF 完整 Markdown 缓存与章节级提取 |
@@ -107,7 +107,7 @@
 
 ### 5.2 安装、更新与卸载（单行引导 + CLI 内置自闭环）
 
-- **首次安装**：使用单条引导命令（`scripts/install.ps1` / `scripts/install.sh`）准备 `uv` 与 `scu-litget` 主程序（并清理历史 `scu-lit` 环境），随后立即移交 `scu-litget setup` 自动部署受管 Skill（`~/.agents/skills/scu-litget/`）、私有 CloakBrowser `0.6.5` 内核与可跳过账号配置引导；已有 `uv` 的环境也可直接执行 `uv tool install --python 3.12 git+https://github.com/refined-fish/scu-lit.git` 与 `scu-litget setup`。
+- **首次安装**：使用单条引导命令（`scripts/install.ps1` / `scripts/install.sh`）准备 `uv` 与 `scu-litget` 主程序（并清理历史 `scu-lit` 环境），随后立即移交 `scu-litget setup` 自动部署受管 Skill（`~/.agents/skills/scu-litget/`）、私有 CloakBrowser `0.6.5` 内核与可跳过账号配置引导；已有 `uv` 的环境也可直接执行 `uv tool install --python 3.12 git+https://github.com/refined-fish/scu-litget.git` 与 `scu-litget setup`。
 - **内置升级（`scu-litget update` / `upgrade`）**：无需外部更新脚本。CLI 内部自动调度 `uv tool install --python 3.12 --force --reinstall` 重建隔离环境并清除废弃旧依赖（Windows 下自动执行活动二进制句柄无锁转移与异常回滚；严格维持 `cloakbrowser==0.6.5` 与 `playwright==1.62.0` 锁定），随后调用新版 `scu-litget setup` 同步全局受管 Skill 并校验浏览器内核（同时保留 `ensure_managed_skill_up_to_date` 在常规启动时对比版本兜底刷新 Skill）。支持 `--local` 本地可编辑更新或 `--remote` 切回远程仓库。
 - **内置彻底卸载（`scu-litget uninstall`）**：无需外部卸载脚本。单条命令一步清除受管 Skill（含历史遗留受管副本）、私有 CloakBrowser 内核与 profile、配置凭据与会话（传 `--keep-config` 可显式保留配置），并自动调用 `uv tool uninstall` 移除自身隔离运行环境与全局命令入口；**严禁删除**系统 Chrome/Edge、`uv` 本体、Playwright 共享 `ms-playwright`、用户工作区文件及非受管自装组件。
 

@@ -316,6 +316,7 @@ def auth_logout(config: AppConfig, *, forget: bool = False) -> dict[str, Any]:
             config.idaas_token_path,
             config.site_list_cache_path,
             config.acl_cache_path,
+            config.carsi_state_path,
             config.session_check_path,
         ):
             if p.is_file():

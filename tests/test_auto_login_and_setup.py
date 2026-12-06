@@ -336,6 +336,15 @@ def test_resolve_update_target_preserves_editable_and_supports_overrides(tmp_pat
     assert args_local == ["--editable", str(repo_dir.resolve())]
     assert meta_local["editable"] is True
 
+    # Legacy `scu-lit.git` receipt is transparently migrated to the new `scu-litget.git` repo URL.
+    (receipt_dir / "uv-receipt.toml").write_text(
+        '[tool]\nrequirements = [{ name = "scu-litget", git = "https://github.com/refined-fish/scu-lit.git" }]\n',
+        encoding="utf-8",
+    )
+    args_migrated, meta_migrated = resolve_update_target(tool_dir)
+    assert args_migrated == ["git+https://github.com/refined-fish/scu-litget.git"]
+    assert meta_migrated["source"] == DEFAULT_INSTALL_SPEC
+
     with pytest.raises(ValueError):
         resolve_update_target(tool_dir, local_path=str(tmp_path / "missing"))
 

@@ -14,6 +14,12 @@ from urllib.parse import quote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
+from .carsi import (
+    bind_carsi_session,
+    build_carsi_wayfless_url,
+    clear_carsi_domain_bound,
+    is_carsi_domain_bound,
+)
 from .config import CARSI_DS_URL, AppConfig
 from .errors import FetchFailedError, HumanVerificationRequiredError, ScuAuthRequiredError
 from .models import AccessPlan, PaperMetadata
@@ -289,12 +295,58 @@ async def _find_and_click_pdf_button(page: Any, dest_path: Path, timeout_ms: int
     return None
 
 
+async def navigate_institutional_target(
+    page: Any,
+    meta: PaperMetadata,
+    plan: AccessPlan,
+    config: AppConfig,
+    *,
+    headed: bool = False,
+    force_carsi_bind: bool = False,
+) -> tuple[str, int | None, bool]:
+    """Navigate to `target_url`, performing automatic CARSI WAYFless binding when needed.
+
+    Returns `(target_url, last_http_status, used_prebound_carsi)`.
+    """
+    target_url = build_institutional_target_url(meta, plan)
+    wayfless_url = plan.carsi_sso_url or (
+        build_carsi_wayfless_url(target_url) if plan.scu_channel == "carsi" else None
+    )
+    target_host = (urlparse(target_url).hostname or "").lower()
+
+    if plan.scu_channel == "carsi" and wayfless_url:
+        already_bound = is_carsi_domain_bound(config, target_host)
+        if force_carsi_bind or not already_bound:
+            status = await bind_carsi_session(
+                page, wayfless_url, target_url, config, headed=headed
+            )
+            return target_url, status, False
+        nav_resp = await page.goto(
+            target_url,
+            wait_until="domcontentloaded",
+            timeout=int(config.browser_timeout * 1000),
+        )
+        status = getattr(nav_resp, "status", None) if nav_resp is not None else None
+        await page.wait_for_timeout(1500)
+        await ensure_no_gate_browser(page, headed=headed, config=config, http_status=status)
+        return target_url, status, True
+
+    nav_resp = await page.goto(
+        target_url,
+        wait_until="domcontentloaded",
+        timeout=int(config.browser_timeout * 1000),
+    )
+    status = getattr(nav_resp, "status", None) if nav_resp is not None else None
+    await page.wait_for_timeout(1500)
+    await ensure_no_gate_browser(page, headed=headed, config=config, http_status=status)
+    return target_url, status, False
+
+
 async def _browser_fetch_pdf(
     meta: PaperMetadata, plan: AccessPlan, dest_path: Path, config: AppConfig, *, headed: bool
 ) -> dict[str, Any]:
     from .browser_auth import open_browser_context
 
-    target_url = build_institutional_target_url(meta, plan)
     timeout_ms = int(config.browser_timeout * 1000)
     channel = plan.scu_channel
     captured: list[tuple[str, bytes]] = []
@@ -313,14 +365,9 @@ async def _browser_fetch_pdf(
         src_url, data = captured[-1]
         return _pdf_result(dest_path, data, src_url, _source_name(channel, tag), validate_pdf_bytes(data)[1])
 
-    async with open_browser_context(config, headed=headed) as (context, page):
-        page.on("response", _on_response)
-        nav_resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-        last_status = getattr(nav_resp, "status", None) if nav_resp is not None else None
-        await page.wait_for_timeout(1500)
-        await ensure_no_gate_browser(page, headed=headed, config=config, http_status=last_status)
+    async def _attempt_pdf_extraction(context: Any, page: Any, last_status: int | None) -> tuple[dict[str, Any] | None, int | None]:
         if captured:
-            return _from_capture("intercept")
+            return _from_capture("intercept"), last_status
 
         pdf_urls = _candidate_pdf_urls_from_page(page.url, await page.content(), meta)
 
@@ -337,7 +384,7 @@ async def _browser_fetch_pdf(
                     data = await api_resp.body()
                     ok, pages, _ = validate_pdf_bytes(data)
                     if ok:
-                        return _pdf_result(dest_path, data, api_resp.url, _source_name(channel, "request"), pages)
+                        return _pdf_result(dest_path, data, api_resp.url, _source_name(channel, "request"), pages), last_status
                     ctype = (api_resp.headers.get("content-type") or "").lower()
                     if "html" in ctype:
                         hop_html = data.decode("utf-8", errors="replace")
@@ -351,8 +398,11 @@ async def _browser_fetch_pdf(
                                 hop_data = await hop_resp.body()
                                 hop_ok, hop_pages, _ = validate_pdf_bytes(hop_data)
                                 if hop_ok:
-                                    return _pdf_result(
-                                        dest_path, hop_data, hop_resp.url, _source_name(channel, "request_hop"), hop_pages
+                                    return (
+                                        _pdf_result(
+                                            dest_path, hop_data, hop_resp.url, _source_name(channel, "request_hop"), hop_pages
+                                        ),
+                                        last_status,
                                     )
             except Exception:
                 continue
@@ -360,7 +410,7 @@ async def _browser_fetch_pdf(
         # 2. Click download triggers (handles signed redirect chains)
         dl_res = await _find_and_click_pdf_button(page, dest_path, timeout_ms, _source_name(channel, "download"))
         if dl_res:
-            return dl_res
+            return dl_res, last_status
 
         # 3. Navigate to candidate PDF URLs (browser PDF viewer / intermediate viewer / download)
         for pdf_url in pdf_urls[:3]:
@@ -379,12 +429,12 @@ async def _browser_fetch_pdf(
                         "page_count": pages,
                         "size_bytes": dest_path.stat().st_size,
                         "source": _source_name(channel, "nav_download"),
-                    }
+                    }, last_status
                 dest_path.unlink(missing_ok=True)
             except Exception:
                 await ensure_no_gate_browser(page, headed=headed, config=config, http_status=last_status)
                 if captured:
-                    return _from_capture("nav_intercept")
+                    return _from_capture("nav_intercept"), last_status
                 try:
                     inter_html = await page.content()
                 except Exception:
@@ -400,11 +450,35 @@ async def _browser_fetch_pdf(
                             hop_data = await hop_resp.body()
                             hop_ok, hop_pages, _ = validate_pdf_bytes(hop_data)
                             if hop_ok:
-                                return _pdf_result(
-                                    dest_path, hop_data, hop_resp.url, _source_name(channel, "nav_hop"), hop_pages
+                                return (
+                                    _pdf_result(
+                                        dest_path, hop_data, hop_resp.url, _source_name(channel, "nav_hop"), hop_pages
+                                    ),
+                                    last_status,
                                 )
                     except Exception:
                         continue
+        return None, last_status
+
+    async with open_browser_context(config, headed=headed) as (context, page):
+        page.on("response", _on_response)
+        target_url, last_status, used_prebound = await navigate_institutional_target(
+            page, meta, plan, config, headed=headed
+        )
+        found, last_status = await _attempt_pdf_extraction(context, page, last_status)
+        if found is not None:
+            return found
+
+        # If a previously bound CARSI publisher cookie expired early, re-bind once via WAYFless and retry.
+        if used_prebound:
+            clear_carsi_domain_bound(config, urlparse(target_url).hostname)
+            _, last_status, _ = await navigate_institutional_target(
+                page, meta, plan, config, headed=headed, force_carsi_bind=True
+            )
+            found, last_status = await _attempt_pdf_extraction(context, page, last_status)
+            if found is not None:
+                return found
+
         raise EngineFailure(
             f"no downloadable PDF found from {page.url} (HTTP {last_status})",
             url=page.url,
@@ -417,19 +491,31 @@ async def _browser_fetch_html(
 ) -> tuple[str, str]:
     from .browser_auth import open_browser_context
 
-    target_url = build_institutional_target_url(meta, plan)
     async with open_browser_context(config, headed=headed) as (_, page):
-        nav_resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=int(config.browser_timeout * 1000))
-        status = getattr(nav_resp, "status", None) if nav_resp is not None else None
-        await page.wait_for_timeout(1800)
-        await ensure_no_gate_browser(page, headed=headed, config=config, http_status=status)
-        if status and status >= 400:
+        target_url, status, used_prebound = await navigate_institutional_target(
+            page, meta, plan, config, headed=headed
+        )
+        await page.wait_for_timeout(300)
+        if status and status >= 400 and not used_prebound:
             raise EngineFailure(
                 f"article page returned HTTP {status} at {page.url}",
                 url=page.url,
                 http_status=status,
             )
-        return page.url, await page.content()
+        html_text = await page.content()
+        if used_prebound and not _extract_article_html_sections(html_text, meta):
+            clear_carsi_domain_bound(config, urlparse(target_url).hostname)
+            _, status, _ = await navigate_institutional_target(
+                page, meta, plan, config, headed=headed, force_carsi_bind=True
+            )
+            if status and status >= 400:
+                raise EngineFailure(
+                    f"article page returned HTTP {status} at {page.url}",
+                    url=page.url,
+                    http_status=status,
+                )
+            html_text = await page.content()
+        return page.url, html_text
 
 
 # --------------------------------------------------------------------------- public API

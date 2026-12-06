@@ -14,6 +14,7 @@
   2. 全程直连公网 `https://id.scu.edu.cn` 获取验证码、SM2 公钥并提交显式字节体（携带 `Content-Length`）获取 `access_token`；
   3. 向 `POST https://id.scu.edu.cn/api/bff/v1.2/commons/session/save` 发送空 JSON 对象 `b"{}"`（携带 `Authorization: Bearer <access_token>`），直接在 `id.scu.edu.cn` 域种下 `IDP_SEC_TOKEN`、`IDaaS_ID` 与 `JSESSIONID` 根 Cookie；
   4. 逐跳跟随直连 CAS 地址（跨源自动剥离敏感请求头、转义 `Location` 字面空格），第 0 跳即返回 `302 -> https://webvpn.scu.edu.cn/callback/cas/...?ticket=ST-...`，**无需浏览器环境、无需短信二次验证即可签发 CAS 票据**。
+  5. **CARSI 单点登录指纹对齐**：竹云 IDaaS 对 `session/save` 签发的 `IDP_SEC_TOKEN` 与 `access_token` 绑定了请求 `User-Agent`；HTTP 登录层将 `DEFAULT_UA` 严格对齐至 CloakBrowser `0.6.5` 内核原生 `Chrome/146.0.0.0 Safari/537.36`，使持久浏览器发起 CARSI SSO（`idp.scu.edu.cn` -> `id.scu.edu.cn/.../plugin_carsi`）时直接免密复用根 Cookie 换票（规避 `code: 827 browser mismatch`）。
 
 ## 2. 四级无损会话恢复与自动登录体系
 

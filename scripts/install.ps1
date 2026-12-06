@@ -21,7 +21,7 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 # 静默移除旧版 scu-lit 隔离环境（若曾安装），避免遗留旧命令
 & uv tool uninstall scu-lit *> $null
 
-$spec = "git+https://github.com/refined-fish/scu-lit.git"
+$spec = "git+https://github.com/refined-fish/scu-litget.git"
 $installArgs = @("--python", "3.12", "--force")
 if ($Local) {
     $repoRoot = Split-Path $PSScriptRoot -Parent
