@@ -1,18 +1,20 @@
 {
   "version": 1,
-  "account": {
-    "username": "2024xxxxxx",
-    "password": "replace-with-your-password"
-  },
   "browser": {
     "headless": true,
-    "challenge_wait_sec": 30
+    "challenge_wait_sec": 30.0,
+    "timeout_sec": 35.0
   },
   "network": {
-    "timeout_sec": 25
+    "timeout_sec": 25.0
   },
   "login": {
     "auto": true,
-    "captcha_ocr": true
+    "captcha_ocr": true,
+    "max_failures": 3,
+    "base_cooldown_sec": 300
+  },
+  "cache": {
+    "max_mb": 500
   }
 }

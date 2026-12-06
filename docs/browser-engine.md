@@ -1,37 +1,28 @@
-# 浏览器与挑战处理设计
+# 专用浏览器运行时、挑战降级与诊断设计
 
-- 状态：已落地（2026-12-06）
-- 约束：固定使用 CloakBrowser `0.6.5` 与 Playwright `1.62.0`（未经人工授权不跨版本升级）。
-- 上层原则：`docs/PRINCIPLES.local.md`；整体架构：`docs/ARCHITECTURE.md`。
+- 状态：已落地（v1.0.0）
+- 上层原则：`docs/PRINCIPLES.local.md`；整体架构：[docs/ARCHITECTURE.md](ARCHITECTURE.md)。
 
-## 1. 组件锁定
+## 1. 版本锁定与私有隔离托管
 
-| 组件 | 版本 | 角色 |
+| 组件 | 锁定版本 | 托管位置与约束 |
 | :--- | :--- | :--- |
-| CloakBrowser | `0.6.5` | 唯一反检测 Chromium 内核（免商业 license 的最后版本） |
-| Playwright | `1.62.0` | 浏览器协议与上下文驱动层（`1.65+` 与 `cloakbrowser 0.6.5` 内部模块不兼容） |
-| ddddocr | `1.6.1` | 统一身份认证图形验证码本地离线 OCR |
+| CloakBrowser | `==0.6.5` | 免商业授权且免注册 Key 的 Chromium 146 内核；私有托管于 `<ROOT>/runtime/browser/`，强制 `CLOAKBROWSER_AUTO_UPDATE=false`，未经人工授权禁止跨版本升级 |
+| Playwright | `==1.62.0` | 安装于 `<ROOT>/runtime/venv/`（安装全程 `--no-cache` 零外部缓存残留） |
+| 对外诊断代号 | `chromium-146 (engine/0.6.5)` | 面向 CLI JSON 输出采用中性版本标识，不暴露底层敏感词汇 |
 
-- 运行时默认注入 `CLOAKBROWSER_AUTO_UPDATE=false` 并将启动期无关输出重定向至日志流，禁止后台自动更新内核或向标准输出打印升级提示干扰 JSON 解析。
-- 内核下载至项目私有目录（Windows `%LOCALAPPDATA%\scu-litget\browser\cloakbrowser`，Linux `~/.local/share/scu-litget/browser/cloakbrowser`），绝不覆盖系统 Chrome/Edge 或共享 Playwright 缓存。
+- 宿主前置环境（Linux 系统图形/安全动态库与字体、Windows 系统运行库、宿主 `Python 3.11~3.13` 或全局 `uv`）复用宿主已有环境，缺失或版本不兼容时由 `scu-litget doctor` / `init` 精准输出手动安装指引。
 
-## 2. 挑战检测与人工兜底流程
+## 2. 并发管控与挑战降级策略
 
-```text
-打开 WebVPN / CARSI 目标出版商页
-  ├─ 动态 JS 挑战（如 Cloudflare Turnstile / "Just a moment..." / "请稍候…"）
-  │    └─ 自动轮询等待通过（默认最长 30 秒，可由 browser.challenge_wait_sec 配置）
-  ├─ 静态 WAF 拦截页（如剥离巨型内联 <style> 后检出 ::CLOUDFLARE_ERROR_1000S_BOX::）
-  │    └─ 无头模式不空等 30 秒，立即进入兜底判定
-  └─ 未自动通过时：
-       ├─ 桌面环境加 `--headed` → 打开可见窗口等待本人完成验证并持久化 Cookie
-       └─ 无头 / 无 GUI 服务器 → 快速返回退出码 3 (`human_verification_required`)
-```
+- **单实例互斥锁**：浏览器 Profile（`<ROOT>/runtime/browser-profile/`）与认证会话受 `<ROOT>/state/session.lock` 跨进程互斥锁串行保护；并发冲突返回退出码 `4`（`browser_busy`）。
+- **分级挑战处理**：
+  1. 动态等待门禁（`js_interstitial_challenge`）：无头模式下自动等待消解（默认最长 `30s`）；
+  2. 静态访问限制（`waf_access_restricted`）、交互验证门禁（`interactive_verification_gate`）或动态等待超时：
+     - **桌面图形可交互终端**（`has_gui && is_tty`，或显式传入 `--headed`）：自动降级拉起可视化浏览器窗口（`--headed`）供人工完成验证并同步写回 Cookie；
+     - **无图形环境（Headless Server）或非交互环境（Agent / 管道调用）**：立即快速失败，返回退出码 `3`（`human_verification_required`）。
 
-## 3. 失败可诊断性要求
+## 3. 结构化失败诊断与反污染校验
 
-任何抓取或验证失败均拒绝静默返回空内容，在 `error.details` 中结构化输出：
-- `url`：实际受阻页面 URL；
-- `challenge_type`：挑战或拦截分类（如 `cloudflare_challenge`、`cloudflare_waf_block`、`captcha_challenge`）；
-- `browser`：`cloakbrowser-0.6.5`；
-- `http_status`：上游页面或 PDF 请求的实际 HTTP 状态码（如 `403`、`418`）。
+- 任何抓取失败均拒绝静默返回空内容，在 `error.details` 中输出：`url`、`stage`、`challenge_type`、`http_status`、`scu_channel` 与 `browser`。
+- L2 全文落盘前校验有效字符长度与门禁特征；L3 PDF 导出强制执行 `%PDF-` 魔数与 `PyMuPDF` 页数校验；L2 PDF 转 Markdown 过程中的临时 PDF 文件在提取完毕后立即删除，不在缓存目录驻留重型二进制文件。

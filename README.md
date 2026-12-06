@@ -1,18 +1,18 @@
 # scu-litget
 
-`scu-litget` 是一个面向 AI Agent 与本地工作流的四川大学机构文献获取命令行工具：根据已知的目标出版商文献标识符（DOI、PMID、PMCID、Elsevier PII 或出版商文章 URL），通过四川大学机构权限通道（WebVPN / CARSI）稳定获取文献的 PDF、结构化正文（Markdown）、高清图表与补充材料。
+`scu-litget` 是一个面向 AI Agent 与科研命令行工作流的四川大学机构学术文献分层获取工具：给定具体的目标文献 URL、DOI、PMID、PMCID 或 Elsevier PII，通过四川大学机构权限通道（WebVPN / CARSI）按三层渐进方式获取题录路由卡、结构化全文切片、原版 PDF、高清图表与补充材料。
 
-`scu-litget` 专职处理需经四川大学机构通道访问的非公开出版商文献，不负责关键词检索、文献发现或公开预印本（如 arXiv）抓取。
-
-> 本 README 仅保留项目简介与使用方法。架构设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；本地治理基准以 `docs/PRINCIPLES.local.md` 为准。
+> 本工具专为需要机构订阅权限的非公开文献设计；对于已知开放获取（Open Access）的公开文献，建议优先使用轻量公开接口以减少不必要的等待开销。架构设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ---
 
-## 安装
+## 环境要求与安装
 
-要求：Windows 10/11 x64 或 Linux x64（含无桌面 SSH 服务器）；无需 Docker，无需预装系统 Chrome/Edge。单条引导命令会自动准备 `uv` 与 `scu-litget` 主程序，并由主程序完成私有 CloakBrowser `0.6.5` 内核、本地验证码 OCR、全局受管 Skill 与首次配置初始化。
+### 前置环境
+- **操作系统**：Windows 10/11 x64 或 Linux x64（支持桌面环境与无桌面 SSH 服务器）
+- **通用底座**：宿主已安装 `Python 3.11~3.13`（或全局 `uv`）；Linux 无头服务器需具备基础 Chromium 系统动态库与字体（缺失时 `scu-litget doctor` 会给出精确安装命令）。项目专属依赖包与浏览器内核由主程序自动隔离托管至单一私有目录（Windows `%LOCALAPPDATA%\scu-litget`，Linux `~/.scu-litget`）。
 
-**单行引导安装（推荐，开箱即用）**
+### 单行安装引导
 
 ```powershell
 # Windows PowerShell
@@ -22,107 +22,81 @@ irm https://raw.githubusercontent.com/refined-fish/scu-litget/main/scripts/insta
 curl -LsSf https://raw.githubusercontent.com/refined-fish/scu-litget/main/scripts/install.sh | bash
 ```
 
-**已有 `uv` 环境分步安装**
+本地源码仓库构建并安装：
 
 ```powershell
-uv tool install --python 3.12 git+https://github.com/refined-fish/scu-litget.git
-scu-litget setup
+# Windows
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Local
+
+# Linux
+bash ./scripts/install.sh --local
 ```
-
-安装完成后会自动引导首次配置（可跳过；若跳过，下次交互启动时会继续提醒）。
-
-> **从旧版（0.2 / 0.3 / 0.4 `scu-lit`）迁移**：单行引导脚本会自动移除旧 `scu-lit` 环境（若 0.2 曾连带安装且不再需要 `paper-search-mcp`，可自行运行 `uv tool uninstall paper-search-mcp`）；`scu-litget setup` 会自动清理旧版 `literature-retrieval` 受管 Skill 并无损迁移已有配置与缓存。
 
 ---
 
-## 首次配置
+## 初始化与认证管理
 
 ```powershell
-scu-litget init          # 录入川大学工号与密码并可选立即验证会话
-scu-litget init --skip   # 暂时跳过；下次交互启动时再次提醒
-scu-litget init --force  # 更新已保存的学工号或密码
-```
+# 交互式初始化（校验前置环境、准备私有运行时、部署全局 Skill 并加密录入川大凭据）
+scu-litget init
 
-- 账号密码保存在当前用户私有配置目录（Windows：`%APPDATA%\scu-litget\config.json`；Linux：`~/.config/scu-litget/config.json`），不写入代码仓库或程序目录。
-- 配置完成后，无论在交互式终端还是由 AI Agent 非交互后台调用，`scu-litget` 均会自动完成直连统一身份认证（本地 OCR 识别验证码）与无损会话续期，日常使用无需重复输入密码或短信验证码；若上游风控极端情况下要求二次认证，可在终端运行 `scu-litget auth login` 按提示输入短信或动态口令。
+# 暂时跳过凭据录入（下次交互启动时会自动提醒重入）
+scu-litget init --skip
+
+# 非交互管道安全录入凭据（严禁命令行参数明文传密）
+$pwd | scu-litget init --username 2024xxxxxx --password-stdin
+
+# 查看会话状态 / 尝试无损续期 / 手动终端登录 / 退出会话
+scu-litget auth status --renew --compact
+scu-litget auth login
+scu-litget auth logout --forget --compact
+```
 
 ---
 
-## 使用方法
+## 三层渐进使用方法
 
-所有命令向标准输出打印 UTF-8 JSON；加 `--compact` 输出单行 JSON，便于 AI Agent 解析。涉及持久化浏览器会话的命令（`pdf`、`text`、`assets`、`open`）共享同一配置目录锁，请串行执行，切勿并发调用。
+所有业务与诊断命令向 `stdout` 输出纯净 UTF-8 JSON（加 `--compact` 输出单行 JSON），日志与提示输出至 `stderr`。涉及浏览器会话的命令共享互斥锁，请串行调用。
 
 ```powershell
-# 解析出版商元数据与川大通道路由（WebVPN / CARSI）
+# [L1] 元数据、摘要、资源概览与通道路由卡（毫秒级缓存复用）
 scu-litget info "10.1038/s41586-024-07487-w" --compact
 
-# 下载并校验出版商原版 PDF
+# [L2] 全文转换缓存与按需切片（默认返回章节大纲与 1-based 行号区间）
+scu-litget text "10.1038/s41586-024-07487-w" --compact
+scu-litget text "10.1038/s41586-024-07487-w" --lines 120:260 --compact
+scu-litget text "10.1038/s41586-024-07487-w" --sections "Methods,Discussion" --max-chars 20000 --compact
+
+# [L3] 资产句柄探测与指定路径导出（仅缓存句柄清单，不缓存重型二进制文件）
+scu-litget assets "10.1038/s41586-024-07487-w" --compact
+scu-litget assets "10.1038/s41586-024-07487-w" --download --ids "fig-1,supp-1" -o .\downloads --compact
 scu-litget pdf "10.1038/s41586-024-07487-w" -o .\downloads --compact
 
-# 获取结构化正文 Markdown（先查看章节大纲，再按需提取指定章节）
-scu-litget text "10.1038/s41586-024-07487-w" --outline -o .\downloads --compact
-scu-litget text "10.1038/s41586-024-07487-w" --sections "Abstract,Discussion" --max-chars 20000 -o .\downloads --compact
+# 强制刷新本地缓存（适用于 info / text / assets / pdf）
+scu-litget text "10.1038/s41586-024-07487-w" --refresh --compact
 
-# 探测并按需下载高清原图与补充材料
-scu-litget assets "PMC7759461" --probe -o .\downloads --compact
-scu-litget assets "PMC7759461" --download --types figures,supplements -o .\downloads --compact
-scu-litget assets "PMC7759461" --download --types figures --names "Figure 1,Fig. 2" -o .\downloads --compact
-
-# 桌面环境打开可见浏览器完成首次 CARSI 机构选择或人机验证
-scu-litget open "10.1126/science.xxxxxx" --carsi
-
-# 会话状态与环境自检
-scu-litget auth status --renew --compact
-scu-litget doctor --compact
+# 桌面环境打开可见浏览器窗口完成首次 CARSI 机构确认或人工访问验证
+scu-litget open "10.1126/science.add4639" --carsi
 ```
-
-遇到高强度人机验证拦截（退出码 `3`）时，桌面环境可加 `--headed` 在可见浏览器窗口完成一次验证；无图形界面的服务器会快速失败并返回包含 URL、挑战类型、浏览器标识与 HTTP 状态码的诊断 JSON。
 
 ---
 
-## 配置文件与环境变量
-
-配置模板见 [config.example.json](config.example.json)：
-
-```json
-{
-  "version": 1,
-  "account": { "username": "2024xxxxxx", "password": "******" },
-  "browser": { "headless": true, "challenge_wait_sec": 30 },
-  "network": { "timeout_sec": 25 },
-  "login": { "auto": true, "captcha_ocr": true }
-}
-```
-
-支持的环境变量覆盖（见 [.env.example](.env.example)）：
-`SCU_LITGET_USERNAME`、`SCU_LITGET_PASSWORD`、`SCU_LITGET_CONFIG_DIR`、`SCU_LITGET_DATA_DIR`、`SCU_LITGET_OUTPUT_DIR`、`SCU_LITGET_LOG_LEVEL`、`SCU_LITGET_GUI`。
-
----
-
-## 更新与卸载
-
-安装完成后，升级与卸载均通过 `scu-litget` 内置命令一步完成，无需外部脚本：
+## 运维、缓存、升级与卸载
 
 ```powershell
-# 升级至最新版本（重建隔离环境、清理废弃旧依赖，并自动同步全局受管 Skill 与校验浏览器内核）
-scu-litget update
+# 环境与会话全面自检
+scu-litget doctor --compact
 
-# 本地源码仓库开发调试时，以可编辑模式更新全局环境
-scu-litget update --local .
+# 查看或清空本地文献元数据/全文缓存（默认上限 500 MB 自动 LRU 淘汰）
+scu-litget cache status --compact
+scu-litget cache clean --compact
 
-# 彻底卸载（一步清除受管 Skill、私有浏览器内核、配置凭据、会话缓存及自身 uv 隔离环境）
+# 增量升级组件与同步 Skill（若有任务正在运行会提示等待结束后再更新）
+scu-litget upgrade
+scu-litget upgrade --local .
+
+# 彻底卸载（终止受管进程、按 manifest.json 精准清除外部 Skill 与 PATH 配置、彻底删除内部根目录）
 scu-litget uninstall
-
-# 若卸载时希望保留已配置的账号密码与会话（例如准备稍后重装）
-scu-litget uninstall --keep-config
 ```
 
----
-
-## 文档索引
-
-- 整体架构设计：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 统一认证、直连免二次验证与无损续期设计：[docs/auth-design.md](docs/auth-design.md)
-- 仿真浏览器与挑战兜底设计：[docs/browser-engine.md](docs/browser-engine.md)
-- 本地治理原则：`docs/PRINCIPLES.local.md`（仅本地留存，人工授权修改）
-- 历史开发归档：`docs/dev/`
+配置示例见 [config.example.json](config.example.json)，可选环境变量覆盖见 [.env.example](.env.example)。

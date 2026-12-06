@@ -1,15 +1,21 @@
-# Python & venv
+# Rust build & distribution artifacts
+/target/
+/dist/
+
+# Python & legacy build caches
 .venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
-dist/
+.ruff_cache/
 build/
 
 # Secrets & local runtime state
 .env
 config.json
+credentials.enc
+manifest.json
 .tmp-antigravity/
 downloads/
 browser-profile/
@@ -17,9 +23,11 @@ storage_state.json
 site_list_cache.json
 acl_cache.json
 
-# Local, human-only governance (must never be committed or uploaded)
+# Local, human-only governance (must NEVER be committed or packaged)
 docs/PRINCIPLES.local.md
-docs/PRINCIPLES.local.sha256
+docs/PRINCIPLES.local.*
+*.local.md
+*.local.sha256
 
 # OS / IDE
 .DS_Store

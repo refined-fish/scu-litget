@@ -1,32 +1,46 @@
 ---
 name: scu-litget
 description: >-
-  Retrieve non-public academic articles (PDF, structured Markdown full text, high-resolution figures,
-  and supplementary materials) through Sichuan University institutional access (`scu-litget` CLI) when
-  you already have a reliable target identifier (DOI, PMID, PMCID, Elsevier PII, or publisher article URL).
-  Do not use for keyword search, literature discovery, or open preprints such as arXiv.
+  Retrieve subscription-gated academic literature via Sichuan University institutional access
+  (`scu-litget` CLI) in three progressive layers: L1 metadata & routing card, L2 cached Markdown
+  outline & line/section slices, and L3 figure/supplement/PDF handle manifests & exports. Use ONLY
+  for restricted non-open-access articles given a concrete URL, DOI, PMID, PMCID, or PII; do NOT
+  call for literature search/discovery or known open-access (OA) papers.
 ---
 
 # SCU Institutional Literature Retrieval (`scu-litget`)
 
-Use `scu-litget` only when you already have a reliable target publisher article identifier (DOI, PMID, PMCID, Elsevier PII, or publisher article URL) and need to retrieve content behind Sichuan University institutional access. `scu-litget` does not perform keyword search, literature discovery, or open preprint (e.g. arXiv) retrieval.
+## Scope & Boundaries
 
-## Commands
+- **Target use case**: Subscription-restricted publisher articles accessible through Sichuan University institutional channels (`WebVPN` / `CARSI`), given an exact article URL, DOI, PMID, PMCID, or Elsevier PII.
+- **Do NOT use for**: Keyword search, topic discovery, or **known Open Access (OA) articles** (use lightweight public tools for OA papers instead).
+
+## Three-Layer Progressive Workflow
+
+Always start at the lightest layer needed. Metadata, full-text Markdown, and asset handle manifests are cached automatically; pass `--refresh` only when forcing a re-fetch.
 
 ```bash
-scu-litget info "<id>" --compact
-scu-litget pdf "<id>" -o "<output_dir>" --compact
-scu-litget text "<id>" --outline -o "<output_dir>" --compact
-scu-litget text "<id>" --sections "Methods,Results" --max-chars 25000 -o "<output_dir>" --compact
-scu-litget assets "<id>" --probe -o "<output_dir>" --compact
-scu-litget assets "<id>" --download --types figures,supplements -o "<output_dir>" --compact
-scu-litget assets "<id>" --download --types figures --names "Figure 1,Fig. 2" -o "<output_dir>" --compact
+# L1 — Metadata, abstract, resource overview, and SCU channel routing card
+scu-litget info "<id_or_url>" --compact
+
+# L2 — Full-text Markdown cache: inspect section outline + 1-based line ranges first, then slice
+scu-litget text "<id_or_url>" --compact
+scu-litget text "<id_or_url>" --lines 120:260 --compact
+scu-litget text "<id_or_url>" --sections "Methods,Discussion" --max-chars 25000 --compact
+
+# L3 — Asset handles & safe export: probe stable handles first, then export selected items to -o <dir>
+scu-litget assets "<id_or_url>" --compact
+scu-litget assets "<id_or_url>" --download --ids "fig-1,supp-1" -o "<output_dir>" --compact
+scu-litget pdf "<id_or_url>" -o "<output_dir>" --compact
 ```
 
-## Operational Rules
+## Response Envelope & Operational Rules
 
-- Pass `--compact` for single-line UTF-8 JSON output.
-- **Do not run concurrently**: `pdf`, `text`, `assets`, and `open` share a single persistent browser session lock. Always run them sequentially (wait for one command to finish before starting the next).
-- If `scu-litget` reports `scu_auth_required`, ask the user to run `scu-litget init` (or `scu-litget auth login`) once in an interactive terminal, then retry.
-- If `scu-litget` reports `human_verification_required` on a desktop machine, ask the user to run the command with `--headed` once.
-- If a CARSI-routed article (`access_plan.scu_channel == "carsi"`) fails because first-time institutional sign-in is needed, ask the user on a desktop machine to run `scu-litget open "<id>" --carsi` once to bind Sichuan University access, then retry.
+- Every command prints pure UTF-8 JSON to `stdout`:
+  - Success (`exit 0`): `{"ok": true, "data": {...}, "meta": {"next_commands": [...]}}`
+  - Error (`exit 1..6`): `{"ok": false, "error": {"kind": "...", "message": "...", "hint": "...", "details": {...}}}`
+- **Sequential execution**: Browser-backed commands (`text` on cache miss, `assets`, `pdf`, `open`) share a single session lock. Run them one at a time, never in parallel.
+- Pass `--full` to `scu-litget text` only when the entire article body is explicitly required; if `--sections` returns `section_count == 0`, inspect `render.available_sections` or slice with `--lines`.
+- If `error.kind` is `init_required` or `scu_auth_required` (`exit 2`), ask the user to run `scu-litget init` (or `scu-litget auth login`) once in an interactive terminal, then retry.
+- If `error.kind` is `human_verification_required` (`exit 3`), ask the user on a desktop machine to run the command with `--headed` in an interactive terminal once, then retry.
+- If `error.kind` is `environment_unavailable` (`exit 4`), run `scu-litget doctor --compact` to inspect missing prerequisites or ask the user to run `scu-litget init`.

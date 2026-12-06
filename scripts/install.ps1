@@ -1,62 +1,75 @@
 ﻿param(
-    [switch]$Login,
-    [ValidateSet("install", "skip")]
-    [string]$Browser = "install",
     [switch]$SkipInit,
+    [ValidateSet("install", "skip", "none")]
+    [string]$Browser = "install",
     [switch]$Local
 )
 
 $ErrorActionPreference = "Stop"
+$RepoSlug = "refined-fish/scu-litget"
 
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
-    Write-Host "[scu-litget] 未检测到 uv，正在安装 uv..." -ForegroundColor Cyan
-    Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
-    $env:Path = "$HOME\.local\bin;$env:Path"
-}
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
-    Write-Host "[scu-litget] uv 安装失败；请手动安装 uv 后重试。" -ForegroundColor Red
-    exit 1
-}
-
-# 静默移除旧版 scu-lit 隔离环境（若曾安装），避免遗留旧命令
-& uv tool uninstall scu-lit *> $null
-
-$spec = "git+https://github.com/refined-fish/scu-litget.git"
-$installArgs = @("--python", "3.12", "--force")
-if ($Local) {
-    $repoRoot = Split-Path $PSScriptRoot -Parent
-    $installArgs += @("--editable", $repoRoot)
+$RootDir = if ($env:SCU_LITGET_HOME) {
+    $env:SCU_LITGET_HOME
 } else {
-    $installArgs += $spec
+    Join-Path $env:LOCALAPPDATA "scu-litget"
+}
+$BinDir = Join-Path $RootDir "bin"
+$TargetExe = Join-Path $BinDir "scu-litget.exe"
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+
+$Downloaded = $false
+if ($Local) {
+    $RepoRoot = Split-Path $PSScriptRoot -Parent
+    Write-Host "[1/3] 正在从本地源码编译 scu-litget 单二进制 (release)..." -ForegroundColor Cyan
+    if (Test-Path "$HOME\.cargo\bin") {
+        $env:Path = "$HOME\.cargo\bin;$env:Path"
+    }
+    Push-Location $RepoRoot
+    try {
+        & cargo build --release
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $BuiltExe = Join-Path $RepoRoot "target\release\scu-litget.exe"
+        if ($TargetExe -and (Test-Path $TargetExe)) {
+            $OldExe = Join-Path $BinDir "scu-litget.old.exe"
+            Remove-Item -Force $OldExe -ErrorAction SilentlyContinue
+            Rename-Item -Path $TargetExe -NewName "scu-litget.old.exe" -Force -ErrorAction SilentlyContinue
+        }
+        Copy-Item -Path $BuiltExe -Destination $TargetExe -Force
+        $Downloaded = $true
+    } finally {
+        Pop-Location
+    }
+} else {
+    $ReleaseUrl = "https://github.com/$RepoSlug/releases/latest/download/scu-litget-x86_64-pc-windows-msvc.exe"
+    Write-Host "[1/3] 正在获取 scu-litget 预编译单二进制..." -ForegroundColor Cyan
+    $TmpExe = Join-Path $BinDir "scu-litget.download.exe"
+    try {
+        Invoke-WebRequest -Uri $ReleaseUrl -OutFile $TmpExe -UseBasicParsing
+        if (Test-Path $TargetExe) {
+            $OldExe = Join-Path $BinDir "scu-litget.old.exe"
+            Remove-Item -Force $OldExe -ErrorAction SilentlyContinue
+            Rename-Item -Path $TargetExe -NewName "scu-litget.old.exe" -Force -ErrorAction SilentlyContinue
+        }
+        Move-Item -Path $TmpExe -Destination $TargetExe -Force
+        $Downloaded = $true
+    } catch {
+        Remove-Item -Force $TmpExe -ErrorAction SilentlyContinue
+        Write-Host "[scu-litget] 无法从 Release 直接拉取预编译二进制：$($_.Exception.Message)" -ForegroundColor Red
+        exit 1
+    }
 }
 
-Write-Host "[1/3] 正在通过 uv 安装 scu-litget 主程序..." -ForegroundColor Cyan
-uv tool install @installArgs
+$env:Path = "$BinDir;$env:Path"
+Write-Host "[2/3] 正在注册入口环境变量、同步受管 Skill 并校验前置与私有依赖..." -ForegroundColor Cyan
+
+$InitArgs = @("init", "--install-self", "--browser", $Browser)
+$IsInteractive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+if ($SkipInit -or -not $IsInteractive) {
+    $InitArgs += "--skip"
+}
+
+& $TargetExe @InitArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[2/3] 正在刷新用户 PATH 环境..." -ForegroundColor Cyan
-uv tool update-shell | Out-Null
-
-$cliBin = (Get-Command scu-litget -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
-if (-not $cliBin) {
-    $fallbackCandidates = @(
-        (Join-Path $HOME ".local\bin\scu-litget.exe"),
-        (Join-Path $env:USERPROFILE ".local\bin\scu-litget.exe")
-    )
-    $cliBin = $fallbackCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-}
-if (-not $cliBin) {
-    Write-Host "[scu-litget] 安装完成，但当前终端尚未找到 scu-litget。请重开终端后运行: scu-litget setup" -ForegroundColor Red
-    exit 1
-}
-
-$setupArgs = @("setup", "--browser", $Browser)
-if ($SkipInit) { $setupArgs += "--no-init" }
-if ($Login) { $setupArgs += "--login" }
-
-Write-Host "[3/3] 正在由 scu-litget 完成初始化（受管 Skill、CloakBrowser 0.6.5 内核、配置引导与自检）..." -ForegroundColor Cyan
-& $cliBin @setupArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-Write-Host ""
-Write-Host '安装完成！后续升级直接运行 scu-litget update，彻底卸载运行 scu-litget uninstall。' -ForegroundColor Green
+Write-Host "[3/3] 安装完成！根目录已统一收拢至: $RootDir" -ForegroundColor Green
+Write-Host "后续升级运行: scu-litget upgrade | 彻底卸载运行: scu-litget uninstall" -ForegroundColor Green
