@@ -544,8 +544,16 @@ pub async fn execute_init(
     };
 
     let cred_result = if skip_creds {
-        save_onboarding(paths, "skipped");
-        json!({ "status": "skipped" })
+        if already_has_creds {
+            save_onboarding(paths, "completed");
+            json!({
+                "status": "already_configured",
+                "credentials": existing_cred.to_json(),
+            })
+        } else {
+            save_onboarding(paths, "skipped");
+            json!({ "status": "skipped" })
+        }
     } else if password_stdin {
         let u = username
             .map(str::trim)
@@ -811,7 +819,7 @@ pub async fn execute_upgrade(
 
     let mut binary_updated_from: Option<String> = None;
     let mut target_version = env!("CARGO_PKG_VERSION").to_string();
-    let mut replaced_with_remote = false;
+    let mut sync_via_new_binary = false;
 
     if let Some(repo_dir_raw) = local_repo {
         let repo_dir = if repo_dir_raw.trim().is_empty() {
@@ -846,6 +854,7 @@ pub async fn execute_upgrade(
         let built = repo_dir.join("target").join("release").join(bin_name);
         install_binary_and_path(paths, Some(&built), false)?;
         binary_updated_from = Some(built.display().to_string());
+        sync_via_new_binary = true;
     } else {
         let (dl_opt, remote_ver, updated) = fetch_remote_release_binary(paths, force).await?;
         target_version = remote_ver.clone();
@@ -854,11 +863,11 @@ pub async fn execute_upgrade(
             let _ = fs::remove_file(&tmp_dl);
             res?;
             binary_updated_from = Some(format!("github_release:v{remote_ver}"));
-            replaced_with_remote = updated;
+            sync_via_new_binary = updated;
         }
     }
 
-    if replaced_with_remote {
+    if sync_via_new_binary {
         // Hand off component sync (`worker` + `SKILL.md` + `manifest.json`) to the newly installed binary!
         drop(exclusive);
         let new_exe = paths.main_binary_path();

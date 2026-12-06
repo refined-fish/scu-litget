@@ -17,10 +17,11 @@
 
 - **单实例互斥锁**：浏览器 Profile（`<ROOT>/runtime/browser-profile/`）与认证会话受 `<ROOT>/state/session.lock` 跨进程互斥锁串行保护；并发冲突返回退出码 `4`（`browser_busy`）。
 - **分级挑战处理**：
-  1. 动态等待门禁（`js_interstitial_challenge`）：无头模式下自动等待消解（默认最长 `30s`）；
-  2. 静态访问限制（`waf_access_restricted`）、交互验证门禁（`interactive_verification_gate`）或动态等待超时：
-     - **桌面图形可交互终端**（`has_gui && is_tty`，或显式传入 `--headed`）：自动降级拉起可视化浏览器窗口（`--headed`）供人工完成验证并同步写回 Cookie；
-     - **无图形环境（Headless Server）或非交互环境（Agent / 管道调用）**：立即快速失败，返回退出码 `3`（`human_verification_required`）。
+  1. 动态等待门禁（`js_interstitial_challenge`）：无头模式下自动等待消解，并对 Cloudflare Turnstile 尝试一次可见交互（不处理 reCAPTCHA/hCaptcha 图像题），默认最长 `30s`；
+  2. 交互验证门禁（`interactive_verification_gate`）、静态访问限制（`waf_access_restricted`）或动态等待超时：
+     - **能否拉起窗口由实际启动结果决定**：不预先依赖 `has_gui` / `is_tty` 判定；主控把 headed 兜底交给 worker 实际尝试启动可视窗口，成功则拉起窗口等待人工完成验证（最长 `120s`）并同步写回 Cookie；
+     - **headed 启动失败（无图形环境 / 服务会话 / 无窗口站权限）**：立即快速失败，返回退出码 `3`（`human_verification_required`），错误 `reason` 标记为 `gui_unavailable`；
+  3. 硬性访问限制（`access_blocked`）或 Cloudflare 源站不可达（`cf_origin_unreachable`）：属于不可点击的上游限制，立即以退出码 `5`（`service`）返回结构化诊断，不再弹窗空等。
 
 ## 3. 结构化失败诊断与反污染校验
 

@@ -43,18 +43,49 @@ _JS_LOCATION_RE = re.compile(
 )
 _JSON_PDF_URL_RE = re.compile(r'"pdfUrl"\s*:\s*"([^"]+)"')
 
-_WAF_RESTRICTED_MARKERS = (
+_HARD_ACCESS_BLOCK_MARKERS = (
     "::cloudflare_error_",
     "there was a problem providing the content you requested",
-    "attention required! | cloudflare",
 )
-_DYNAMIC_CHALLENGE_MARKERS = (
+_WAF_RESTRICTED_MARKERS = (
+    "attention required! | cloudflare",
+    "sorry, you have been blocked",
+)
+_CF_CHALLENGE_TITLE_MARKERS = (
     "just a moment...",
-    "请稍候",
-    "/cdn-cgi/challenge-platform/",
-    "cf-turnstile",
-    "cf_chl_opt",
+    "just a moment",
     "checking your browser before accessing",
+    "verifying you are human",
+    "请稍候",
+    "正在验证",
+)
+_CF_CHALLENGE_BODY_MARKERS = (
+    "checking your browser before accessing",
+    "verifying you are human",
+    "enable javascript and cookies to continue",
+    "cf-chl-widget",
+)
+_CF_CHALLENGE_URL_MARKERS = (
+    "/cdn-cgi/challenge-platform/",
+    "__cf_chl_tk",
+    "__cf_chl_rt_tk",
+)
+_CF_ORIGIN_UNREACHABLE_MARKERS = (
+    "无法连接到网站",
+    "cannot connect to the website",
+    "this website is not available",
+    "the origin web server is not reachable",
+    "error 521",
+    "error 522",
+    "error 523",
+)
+_CF_CHALLENGE_DOM_RE = re.compile(
+    r"""\b(?:id|class)\s*=\s*["'][^"']*(?:challenge-form|cf-challenge-running|cf-please-wait|cf-browser-verification|challenge-stage|cf-chl-widget)""",
+    re.IGNORECASE,
+)
+_CF_TURNSTILE_IFRAME_RE = re.compile(
+    r"""<iframe\b[^>]*\bsrc\s*=\s*["'][^"']*challenges\.cloudflare\.com""",
+    re.IGNORECASE,
 )
 _INTERACTIVE_GATE_MARKERS = (
     "g-recaptcha",
@@ -215,37 +246,82 @@ def handle_check_browser(req: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- 3. Gate Classification & Browser Context
 
 
-def classify_page_gate(url: str, title: str, html_text: str) -> dict[str, str] | None:
-    low_url = (url or "").lower()
-    low_title = (title or "").lower()
-    stripped = _STYLE_RE.sub(" ", html_text or "")
-    low_html = (
-        (stripped[:40000] + "\n" + stripped[-20000:]).lower()
-        if len(stripped) > 60000
-        else stripped.lower()
+def _title_matches_challenge(title: str) -> bool:
+    normalized = " ".join((title or "").lower().split())
+    return any(
+        normalized == marker or normalized.startswith(marker)
+        for marker in _CF_CHALLENGE_TITLE_MARKERS
     )
 
-    for marker in _DYNAMIC_CHALLENGE_MARKERS:
-        if marker in low_title or marker in low_html or marker in low_url:
+
+def _looks_like_challenge_html(low_html: str, low_url: str) -> bool:
+    if _CF_CHALLENGE_DOM_RE.search(low_html) or _CF_TURNSTILE_IFRAME_RE.search(low_html):
+        return True
+    if any(marker in low_url for marker in _CF_CHALLENGE_URL_MARKERS):
+        return True
+    return any(marker in low_html for marker in _CF_CHALLENGE_BODY_MARKERS)
+
+
+def classify_page_gate(
+    url: str,
+    title: str,
+    html_text: str,
+    *,
+    has_article_content: bool = False,
+) -> dict[str, str] | None:
+    low_url = (url or "").lower()
+    low_title = " ".join((title or "").lower().split())
+    stripped = _STYLE_RE.sub(" ", html_text or "")
+    # Scan the whole document: publisher error pages can place their message far
+    # below the first 60 KB (ScienceDirect's 832 KB CPE00001 page is one example).
+    low_html = stripped.lower()
+
+    # Publisher pages normally carry Cloudflare's challenge-platform/JSD script
+    # as a subresource.  Treat that as a gate only when the document itself has
+    # no article body, otherwise healthy article pages are misclassified.
+    if not has_article_content:
+        if any(marker in low_html for marker in _CF_ORIGIN_UNREACHABLE_MARKERS):
+            return {
+                "kind": "human_verification_required",
+                "challenge_type": "cf_origin_unreachable",
+                "message": "Cloudflare 无法连接目标站点源站（WebVPN/CARSI 映射可能不可达），非人工交互验证可解决。",
+            }
+        if _title_matches_challenge(low_title) or _looks_like_challenge_html(low_html, low_url):
             return {
                 "kind": "human_verification_required",
                 "challenge_type": "js_interstitial_challenge",
                 "message": "目标站点要求完成浏览器访问校验（动态等待门禁）。",
             }
-    for marker in _WAF_RESTRICTED_MARKERS:
-        if marker in low_title or marker in low_html or marker in low_url:
-            return {
-                "kind": "human_verification_required",
-                "challenge_type": "waf_access_restricted",
-                "message": "目标站点网关限制了当前访问请求。",
-            }
-    for marker in _INTERACTIVE_GATE_MARKERS:
-        if marker in low_title or marker in low_html:
-            return {
-                "kind": "human_verification_required",
-                "challenge_type": "interactive_verification_gate",
-                "message": "目标站点要求完成人工交互验证。",
-            }
+        for marker in _HARD_ACCESS_BLOCK_MARKERS:
+            if marker in low_title or marker in low_html or marker in low_url:
+                return {
+                    "kind": "human_verification_required",
+                    "challenge_type": "access_blocked",
+                    "message": "目标站点返回硬性访问限制页（非可点击验证；可能是出版商 WAF、订阅或通道限制）。",
+                }
+        for marker in _WAF_RESTRICTED_MARKERS:
+            if marker in low_title or marker in low_html or marker in low_url:
+                return {
+                    "kind": "human_verification_required",
+                    "challenge_type": "waf_access_restricted",
+                    "message": "目标站点网关限制了当前访问请求。",
+                }
+        for marker in _INTERACTIVE_GATE_MARKERS:
+            if marker in low_title or marker in low_html:
+                return {
+                    "kind": "human_verification_required",
+                    "challenge_type": "interactive_verification_gate",
+                    "message": "目标站点要求完成人工交互验证。",
+                }
+    else:
+        # Even with a body, an explicit Cloudflare block title is authoritative.
+        for marker in _WAF_RESTRICTED_MARKERS:
+            if marker in low_title:
+                return {
+                    "kind": "human_verification_required",
+                    "challenge_type": "waf_access_restricted",
+                    "message": "目标站点网关限制了当前访问请求。",
+                }
 
     host = (urlparse(url).hostname or "").lower()
     if host == WEBVPN_HOST and any(p in low_url for p in ("/auth/", "/login", "?returnurl=")):
@@ -269,6 +345,44 @@ def classify_page_gate(url: str, title: str, html_text: str) -> dict[str, str] |
     return None
 
 
+_ARTICLE_CONTENT_JS = r"""
+() => {
+  const meta = !!document.querySelector(
+    'meta[name="citation_title"], meta[property="og:type"][content="article"]'
+  );
+  const selectors = ['article', '#body', 'div.Body', '.c-article-body', 'section.bodymatter', 'main'];
+  let best = 0;
+  let tag = '';
+  for (const sel of selectors) {
+    for (const el of document.querySelectorAll(sel)) {
+      const text = (el.innerText || '').trim();
+      if (text.length > best) {
+        best = text.length;
+        tag = sel;
+      }
+    }
+  }
+  return { meta, best, tag, body: (document.body && document.body.innerText || '').trim().length };
+}
+"""
+
+
+async def _page_has_article_content(page: Any) -> bool:
+    try:
+        stats = await page.evaluate(_ARTICLE_CONTENT_JS)
+    except Exception:
+        return False
+    if not isinstance(stats, dict):
+        return False
+    if bool(stats.get("meta")):
+        return True
+    best = int(stats.get("best") or 0)
+    tag = str(stats.get("tag") or "")
+    if tag == "main":
+        return best >= 2500
+    return best >= 1200
+
+
 async def inspect_gate(page: Any) -> dict[str, str] | None:
     try:
         title = await page.title()
@@ -278,7 +392,13 @@ async def inspect_gate(page: Any) -> dict[str, str] | None:
         html_text = await page.content()
     except Exception:
         html_text = ""
-    return classify_page_gate(page.url or "", title, html_text)
+    has_content = await _page_has_article_content(page)
+    return classify_page_gate(
+        page.url or "",
+        title,
+        html_text,
+        has_article_content=has_content,
+    )
 
 
 def _load_cookies_for_seed(storage_state_path: str) -> list[dict[str, Any]]:
@@ -288,14 +408,32 @@ def _load_cookies_for_seed(storage_state_path: str) -> list[dict[str, Any]]:
     try:
         state = json.loads(p.read_text(encoding="utf-8"))
         now = time.time()
-        out = []
+        out: list[dict[str, Any]] = []
         for c in (state.get("cookies") or []) if isinstance(state, dict) else []:
             if not isinstance(c, dict) or not c.get("name") or not c.get("domain"):
                 continue
             exp = c.get("expires")
             if isinstance(exp, (int, float)) and 0 < exp < now:
                 continue
-            out.append(c)
+            name = str(c["name"])
+            domain = str(c["domain"]).strip()
+            if name == "webvpn-token" and not domain.startswith("."):
+                domain = f".{domain.lower()}"
+            same_site = str(c.get("sameSite") or "Lax")
+            if same_site not in ("Strict", "Lax", "None"):
+                same_site = "Lax"
+            clean_cookie: dict[str, Any] = {
+                "name": name,
+                "value": str(c.get("value") or ""),
+                "domain": domain,
+                "path": str(c.get("path") or "/"),
+                "httpOnly": bool(c.get("httpOnly", False)),
+                "secure": bool(c.get("secure", False)),
+                "sameSite": same_site,
+            }
+            if isinstance(exp, (int, float)) and exp > 0:
+                clean_cookie["expires"] = float(exp)
+            out.append(clean_cookie)
         return out
     except Exception:
         return []
@@ -338,29 +476,50 @@ async def managed_browser(req: dict[str, Any], *, headed: bool):
 
     Path(profile_dir).mkdir(parents=True, exist_ok=True)
     context = None
+    page = None
     try:
-        context = await cloakbrowser.launch_persistent_context_async(
-            user_data_dir=profile_dir,
-            headless=not headed,
-            locale="zh-CN",
-            timezone="Asia/Shanghai",
-            color_scheme="light",
-            viewport={"width": 1440, "height": 900},
-            humanize=False,
-        )
+        try:
+            context = await cloakbrowser.launch_persistent_context_async(
+                user_data_dir=profile_dir,
+                headless=not headed,
+                locale="zh-CN",
+                timezone="Asia/Shanghai",
+                color_scheme="light",
+                viewport={"width": 1440, "height": 900},
+                # Challenge-gated publishers score automation by input behavior;
+                # keep mouse/keyboard/scroll signals human-like wherever supported.
+                humanize=True,
+            )
+            page = context.pages[0] if context.pages else await context.new_page()
+        except Exception as exc:
+            raise WorkerError(
+                "environment_unavailable",
+                f"浏览器内核启动失败（请运行 `scu-litget doctor` 检查系统图形/安全依赖库）：{type(exc).__name__}: {exc}",
+                stage="browser_launch",
+            ) from None
+
         cookies = _load_cookies_for_seed(storage_state_path)
         if cookies:
-            with contextlib.suppress(Exception):
+            try:
                 await context.add_cookies(cookies)
-        page = context.pages[0] if context.pages else await context.new_page()
+            except Exception:
+                for ck in cookies:
+                    with contextlib.suppress(Exception):
+                        await context.add_cookies([ck])
+
         yield context, page
     except WorkerError:
         raise
     except Exception as exc:
+        cur_u = ""
+        if page is not None:
+            with contextlib.suppress(Exception):
+                cur_u = page.url or ""
         raise WorkerError(
-            "environment_unavailable",
-            f"浏览器内核启动失败（请运行 `scu-litget doctor` 检查系统图形/安全依赖库）：{type(exc).__name__}: {exc}",
-            stage="browser_launch",
+            "service",
+            f"页面导航或执行异常：{type(exc).__name__}: {exc}",
+            stage="browser_exec",
+            url=cur_u,
         ) from None
     finally:
         if context is not None:
@@ -418,6 +577,54 @@ async def _accept_shibboleth_consent(page: Any) -> None:
             await btn.click()
 
 
+async def _flush_storage_state(page: Any, storage_state_path: str) -> None:
+    if not storage_state_path:
+        return
+    with contextlib.suppress(Exception):
+        state = await page.context.storage_state()
+        _save_storage_state_file(storage_state_path, state)
+
+
+async def _try_click_cloudflare_turnstile(page: Any) -> bool:
+    """Make one best-effort click on a Cloudflare Turnstile widget, if visible.
+
+    Only the Cloudflare challenge iframe is touched; reCAPTCHA/hCaptcha image
+    challenges are intentionally left to the human/--headed path.
+    """
+    for frame in page.frames:
+        try:
+            frame_url = (frame.url or "").lower()
+        except Exception:
+            continue
+        if "challenges.cloudflare.com" not in frame_url:
+            continue
+        for selector in (
+            "input[type='checkbox']",
+            "[role='checkbox']",
+            "#challenge-stage",
+            "label[for]",
+        ):
+            locator = frame.locator(selector).first
+            with contextlib.suppress(Exception):
+                if await locator.count() == 0 or not await locator.is_visible():
+                    continue
+                await locator.click(timeout=3500)
+                return True
+        with contextlib.suppress(Exception):
+            body = frame.locator("body").first
+            if await body.count() > 0:
+                box = await body.bounding_box()
+                if box and float(box.get("width") or 0) > 0 and float(box.get("height") or 0) > 0:
+                    # Turnstile renders its checkbox in a closed shadow root on the
+                    # left edge of the widget; click that hit area, not the center.
+                    await page.mouse.click(
+                        float(box["x"]) + min(24.0, float(box["width"]) * 0.1),
+                        float(box["y"]) + float(box["height"]) / 2,
+                    )
+                    return True
+    return False
+
+
 async def wait_or_raise_gate(
     page: Any,
     *,
@@ -425,10 +632,30 @@ async def wait_or_raise_gate(
     challenge_wait_sec: float,
     http_status: int | None,
     stage: str,
+    storage_state_path: str = "",
 ) -> None:
     gate = await inspect_gate(page)
     if not gate:
         return
+
+    def _raise_if_hard_block(current: dict[str, str]) -> None:
+        # These are not clickable human challenges: the WAF/Elsevier page is a
+        # hard block and the Cloudflare origin-unreachable page indicates the
+        # upstream (often the WebVPN mapping) cannot be reached.  Fail fast with
+        # a service diagnostic instead of waiting for a window that cannot help.
+        if current["challenge_type"] not in ("access_blocked", "cf_origin_unreachable"):
+            return
+        raise WorkerError(
+            "service",
+            current["message"],
+            reason=current["challenge_type"],
+            stage=stage,
+            url=page.url or "",
+            challenge_type=current["challenge_type"],
+            http_status=http_status,
+        )
+
+    _raise_if_hard_block(gate)
 
     if (
         gate["kind"] == "human_verification_required"
@@ -436,11 +663,24 @@ async def wait_or_raise_gate(
         and challenge_wait_sec > 0
     ):
         deadline = asyncio.get_running_loop().time() + challenge_wait_sec
+        clicked = False
+        click_attempts = 0
         while asyncio.get_running_loop().time() < deadline:
+            if not clicked and click_attempts < 4:
+                click_attempts += 1
+                clicked = await _try_click_cloudflare_turnstile(page)
+                if clicked:
+                    print(
+                        "[scu-litget] 检测到目标站点的访问校验，已尝试完成一次交互，等待页面恢复...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             await asyncio.sleep(1.5)
             gate = await inspect_gate(page)
             if not gate:
+                await _flush_storage_state(page, storage_state_path)
                 return
+            _raise_if_hard_block(gate)
             if gate["kind"] != "human_verification_required":
                 break
 
@@ -451,11 +691,18 @@ async def wait_or_raise_gate(
             flush=True,
         )
         deadline = asyncio.get_running_loop().time() + 120.0
+        clicked = False
+        click_attempts = 0
         while asyncio.get_running_loop().time() < deadline:
+            if not clicked and click_attempts < 4:
+                click_attempts += 1
+                clicked = await _try_click_cloudflare_turnstile(page)
             await asyncio.sleep(1.5)
             gate = await inspect_gate(page)
             if not gate:
+                await _flush_storage_state(page, storage_state_path)
                 return
+            _raise_if_hard_block(gate)
 
     if gate["kind"] == "scu_auth_required":
         raise WorkerError(
@@ -478,6 +725,19 @@ async def wait_or_raise_gate(
     )
 
 
+async def _safe_goto(page: Any, url: str, timeout_ms: int) -> int | None:
+    try:
+        resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        return getattr(resp, "status", None) if resp else None
+    except Exception as exc:
+        msg = str(exc)
+        if "interrupted by another navigation" in msg or "ERR_ABORTED" in msg:
+            with contextlib.suppress(Exception):
+                await page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+            return None
+        raise
+
+
 async def navigate_target(
     page: Any,
     req: dict[str, Any],
@@ -491,13 +751,13 @@ async def navigate_target(
     carsi_bound_path = str(req.get("carsi_bound_path") or "")
     timeout_ms = int(float(req.get("timeout_sec") or 35.0) * 1000)
     wait_sec = float(req.get("challenge_wait_sec") or 30.0)
+    storage_state_path = str(req.get("storage_state_path") or "")
     target_host = (urlparse(target_url).hostname or "").lower()
 
     if channel == "carsi" and wayfless_url:
         prebound = _is_carsi_bound(carsi_bound_path, target_host)
         if force_carsi or not prebound:
-            resp = await page.goto(wayfless_url, wait_until="domcontentloaded", timeout=timeout_ms)
-            status = getattr(resp, "status", None) if resp else None
+            status = await _safe_goto(page, wayfless_url, timeout_ms)
             stalled_id = 0
             for _ in range(12):
                 await page.wait_for_timeout(1200)
@@ -508,56 +768,87 @@ async def navigate_target(
                     continue
                 if cur_host == SCU_ID_HOST:
                     stalled_id += 1
-                    if stalled_id >= 2:
+                    if stalled_id >= 4:
                         await wait_or_raise_gate(
-                            page, headed=headed, challenge_wait_sec=wait_sec, http_status=status, stage="carsi_sso"
+                            page,
+                            headed=headed,
+                            challenge_wait_sec=wait_sec,
+                            http_status=status,
+                            stage="carsi_sso",
+                            storage_state_path=storage_state_path,
                         )
                         break
                     continue
                 if not any(m in cur.lower() for m in _SSO_TRANSIT_MARKERS):
                     break
                 await wait_or_raise_gate(
-                    page, headed=headed, challenge_wait_sec=wait_sec, http_status=status, stage="carsi_sso"
+                    page,
+                    headed=headed,
+                    challenge_wait_sec=wait_sec,
+                    http_status=status,
+                    stage="carsi_sso",
+                    storage_state_path=storage_state_path,
                 )
             await wait_or_raise_gate(
-                page, headed=headed, challenge_wait_sec=wait_sec, http_status=status, stage="carsi_landing"
+                page,
+                headed=headed,
+                challenge_wait_sec=wait_sec,
+                http_status=status,
+                stage="carsi_landing",
+                storage_state_path=storage_state_path,
             )
+            await page.wait_for_timeout(800)
             cur_parsed = urlparse(page.url or "")
             tgt_parsed = urlparse(target_url)
             if tgt_parsed.hostname and (
                 (cur_parsed.hostname or "").lower() != tgt_parsed.hostname.lower()
                 or (tgt_parsed.path not in ("", "/") and cur_parsed.path in ("", "/"))
             ):
-                r2 = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                status = getattr(r2, "status", None) if r2 else status
+                s2 = await _safe_goto(page, target_url, timeout_ms)
+                status = s2 if s2 is not None else status
                 await page.wait_for_timeout(1200)
                 await wait_or_raise_gate(
-                    page, headed=headed, challenge_wait_sec=wait_sec, http_status=status, stage="article_navigate"
+                    page,
+                    headed=headed,
+                    challenge_wait_sec=wait_sec,
+                    http_status=status,
+                    stage="article_navigate",
+                    storage_state_path=storage_state_path,
                 )
             if target_host and not any(m in (page.url or "").lower() for m in _SSO_TRANSIT_MARKERS):
                 _set_carsi_bound(carsi_bound_path, target_host, True)
             return target_url, status, False
 
-        resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-        status = getattr(resp, "status", None) if resp else None
+        status = await _safe_goto(page, target_url, timeout_ms)
         await page.wait_for_timeout(1400)
         await wait_or_raise_gate(
-            page, headed=headed, challenge_wait_sec=wait_sec, http_status=status, stage="article_navigate"
+            page,
+            headed=headed,
+            challenge_wait_sec=wait_sec,
+            http_status=status,
+            stage="article_navigate",
+            storage_state_path=storage_state_path,
         )
         return target_url, status, True
 
-    resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-    status = getattr(resp, "status", None) if resp else None
+    status = await _safe_goto(page, target_url, timeout_ms)
     await page.wait_for_timeout(1400)
     await wait_or_raise_gate(
-        page, headed=headed, challenge_wait_sec=wait_sec, http_status=status, stage="article_navigate"
+        page,
+        headed=headed,
+        challenge_wait_sec=wait_sec,
+        http_status=status,
+        stage="article_navigate",
+        storage_state_path=storage_state_path,
     )
     return target_url, status, False
 
 
 async def run_with_headed_fallback(req: dict[str, Any], coro_fn):
-    """Execute browser task; if challenge times out in headless mode and desktop interactive fallback is allowed,
-    re-launch once in visible `--headed` mode for human completion."""
+    """Execute a browser task; on a headless human-verification gate, attempt one
+    visible headed run. Whether a window can actually be created is decided by the
+    launch itself, not by TTY/desktop heuristics; if the launch fails, fail fast
+    instead of blocking on a window that does not exist."""
     headed = bool(req.get("headed", False))
     can_fallback = bool(req.get("can_fallback_headed", False))
     try:
@@ -565,11 +856,27 @@ async def run_with_headed_fallback(req: dict[str, Any], coro_fn):
     except WorkerError as err:
         if not headed and can_fallback and err.error_kind == "human_verification_required":
             print(
-                f"[scu-litget] 无头验证未自动通过（{err.challenge_type}），正在桌面交互环境拉起可视窗口供人工验证...",
+                f"[scu-litget] 无头验证未自动通过（{err.challenge_type}），正在尝试拉起可视窗口供人工完成验证...",
                 file=sys.stderr,
                 flush=True,
             )
-            return await coro_fn(True)
+            try:
+                return await coro_fn(True)
+            except WorkerError as headed_err:
+                if (
+                    headed_err.error_kind == "environment_unavailable"
+                    and headed_err.stage == "browser_launch"
+                ):
+                    raise WorkerError(
+                        "human_verification_required",
+                        "目标站点要求人工访问验证，但当前运行环境无法拉起可视化窗口，已快速失败。",
+                        reason="gui_unavailable",
+                        stage=err.stage,
+                        url=err.url,
+                        challenge_type=err.challenge_type,
+                        http_status=err.http_status,
+                    ) from None
+                raise
         raise
 
 
@@ -639,7 +946,7 @@ def _candidate_pdf_urls(page_url: str, html_text: str, doi: str, pii: str) -> li
             candidates.append(f"{origin}/content/pdf/{q_doi}.pdf")
         if "wiley" in low_url:
             candidates.append(f"{origin}/doi/pdfdirect/{q_doi}?download=true")
-        if "tandfonline" in low_url or "sagepub" in low_url:
+        if any(h in low_url for h in ("tandfonline", "sagepub", "science.org", "pnas.org")):
             candidates.append(f"{origin}/doi/pdf/{q_doi}?download=true")
         if "pubs.acs.org" in low_url or "pubs-acs-org" in low_url:
             candidates.append(f"{origin}/doi/pdf/{q_doi}")
@@ -692,6 +999,7 @@ async def _fetch_pdf_in_session(
 ) -> dict[str, Any] | None:
     timeout_ms = int(float(req.get("timeout_sec") or 35.0) * 1000)
     wait_sec = float(req.get("challenge_wait_sec") or 30.0)
+    storage_state_path = str(req.get("storage_state_path") or "")
     channel = str(req.get("scu_channel") or "webvpn")
     doi = str(req.get("doi") or "")
     pii = str(req.get("pii") or "")
@@ -793,7 +1101,12 @@ async def _fetch_pdf_in_session(
             dest_path.unlink(missing_ok=True)
         except Exception:
             await wait_or_raise_gate(
-                page, headed=headed, challenge_wait_sec=wait_sec, http_status=last_status, stage="pdf_navigate"
+                page,
+                headed=headed,
+                challenge_wait_sec=wait_sec,
+                http_status=last_status,
+                stage="pdf_navigate",
+                storage_state_path=storage_state_path,
             )
             if captured:
                 u, b = captured[-1]
@@ -809,22 +1122,61 @@ def _extract_html_sections(html_text: str) -> list[tuple[int, str, str]]:
     soup = BeautifulSoup(html_text, "lxml")
     container = (
         soup.select_one("#body")
+        or soup.select_one("div.Body")
         or soup.select_one("div.c-article-body")
+        or soup.select_one("section.bodymatter")
         or soup.select_one("article")
         or soup.select_one("main")
     )
     if container is None:
         return []
 
+    ui_chrome_re = re.compile(
+        r"(?:^|[\s_-])(?:nav|menu|toolbar|breadcrumb|share|social|author-list|affil|metric|toc|outline)(?:$|[\s_-])",
+        re.IGNORECASE,
+    )
+
+    def _in_ui_chrome(node: Any) -> bool:
+        cur = node.parent
+        while cur is not None and cur is not container:
+            cls = " ".join(cur.get("class") or []) if hasattr(cur, "get") else ""
+            eid = str(cur.get("id") or "") if hasattr(cur, "get") else ""
+            if ui_chrome_re.search(cls) or ui_chrome_re.search(eid):
+                return True
+            cur = getattr(cur, "parent", None)
+        return False
+
+    def _is_para_div(tag: Any) -> bool:
+        return getattr(tag, "name", None) == "div" and str(tag.get("role") or "").lower() == "paragraph"
+
     raw_blocks: list[tuple[int, str, list[str]]] = []
-    for el in container.find_all(["h2", "h3", "h4", "p"]):
-        if el.find_parent(["figure", "table", "aside", "nav"]):
+    for el in container.find_all(
+        lambda t: getattr(t, "name", None) in ("h2", "h3", "h4", "p", "pre", "li") or _is_para_div(t)
+    ):
+        if el.find_parent(["figure", "table", "aside", "nav", "header", "footer"]):
+            continue
+        if _in_ui_chrome(el):
             continue
         if el.name in ("h2", "h3", "h4"):
             t = " ".join(el.get_text(" ", strip=True).split())
             if t:
-                raw_blocks.append((2 if el.name == "h2" else 3, t, []))
-        elif el.name == "p":
+                lvl = 2 if el.name == "h2" else (3 if el.name == "h3" else 4)
+                raw_blocks.append((lvl, t, []))
+        elif el.name == "pre":
+            if el.find_parent("pre"):
+                continue
+            code_txt = el.get_text("\n", strip=True)
+            if code_txt and raw_blocks:
+                raw_blocks[-1][2].append(f"```\n{code_txt}\n```")
+        elif el.name == "li":
+            if el.find_parent("li") or not raw_blocks:
+                continue
+            txt = " ".join(el.get_text(" ", strip=True).split())
+            if len(txt) >= 12:
+                raw_blocks[-1][2].append(f"- {txt}")
+        elif el.name == "p" or _is_para_div(el):
+            if el.find_parent(["li", "pre"]) or el.find_parent(_is_para_div):
+                continue
             txt = " ".join(el.get_text(" ", strip=True).split())
             if not txt:
                 continue

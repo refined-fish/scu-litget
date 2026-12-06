@@ -118,12 +118,16 @@ impl CookieBag {
             if c.expires > 0.0 && c.expires < now {
                 continue;
             }
+            let mut fixed = c.clone();
+            if fixed.name == "webvpn-token" && !fixed.domain.starts_with('.') {
+                fixed.domain = format!(".{}", fixed.domain.to_lowercase());
+            }
             let key = (
-                c.domain.trim_start_matches('.').to_lowercase(),
-                c.path.clone(),
-                c.name.clone(),
+                fixed.domain.trim_start_matches('.').to_lowercase(),
+                fixed.path.clone(),
+                fixed.name.clone(),
             );
-            map.insert(key, c.clone());
+            map.insert(key, fixed);
         }
         Self { map }
     }
@@ -196,7 +200,7 @@ impl CookieBag {
                     let kl = k.trim().to_lowercase();
                     let vt = v.trim();
                     if kl == "domain" && !vt.is_empty() {
-                        domain = vt.to_lowercase();
+                        domain = format!(".{}", vt.trim_start_matches('.').to_lowercase());
                     } else if kl == "path" && !vt.is_empty() {
                         path = vt.to_string();
                     } else if kl == "max-age" {
@@ -239,9 +243,12 @@ impl CookieBag {
     fn merge_into_state(&self, mut existing: StorageState) -> StorageState {
         let mut combined: HashMap<(String, String, String), StoredCookie> = HashMap::new();
         let now = now_secs_f64();
-        for c in existing.cookies.drain(..) {
+        for mut c in existing.cookies.drain(..) {
             if c.expires > 0.0 && c.expires < now {
                 continue;
+            }
+            if c.name == "webvpn-token" && !c.domain.starts_with('.') {
+                c.domain = format!(".{}", c.domain.to_lowercase());
             }
             combined.insert(
                 (
@@ -1710,4 +1717,42 @@ pub fn logout(paths: &RootPaths, forget_credentials: bool) -> Value {
         "credentials_forgotten": forget_credentials,
         "credentials": cred_status.to_json(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_webvpn_domain_cookie_preserves_leading_dot_for_playwright() {
+        let mut bag = CookieBag::default();
+        let req_url = Url::parse("https://webvpn.scu.edu.cn/api/access/auth/finish").unwrap();
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(
+            reqwest::header::SET_COOKIE,
+            "webvpn-token=test_tok; Domain=scu.edu.cn; Path=/; HttpOnly; Secure"
+                .parse()
+                .unwrap(),
+        );
+        bag.ingest_response_cookies(&req_url, &hdrs);
+        let state = bag.merge_into_state(StorageState::default());
+        assert_eq!(state.cookies.len(), 1);
+        assert_eq!(state.cookies[0].domain, ".scu.edu.cn");
+
+        let legacy = StorageState {
+            cookies: vec![StoredCookie {
+                name: "webvpn-token".into(),
+                value: "legacy_tok".into(),
+                domain: "scu.edu.cn".into(),
+                path: "/".into(),
+                expires: -1.0,
+                http_only: true,
+                secure: true,
+                same_site: "Lax".into(),
+            }],
+            origins: vec![],
+        };
+        let upgraded = CookieBag::from_state(&legacy).merge_into_state(StorageState::default());
+        assert_eq!(upgraded.cookies[0].domain, ".scu.edu.cn");
+    }
 }

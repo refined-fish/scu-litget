@@ -100,8 +100,13 @@ pub fn load_l1(paths: &RootPaths, slug: &str) -> Option<CachedL1Record> {
     Some(rec)
 }
 
-pub fn save_l1(paths: &RootPaths, rec: &CachedL1Record, max_mb: u64) -> Result<(), AppError> {
-    let dir = paths.paper_cache_dir(&rec.canonical_slug);
+pub fn save_l1_at_slug(
+    paths: &RootPaths,
+    slug: &str,
+    rec: &CachedL1Record,
+    max_mb: u64,
+) -> Result<(), AppError> {
+    let dir = paths.paper_cache_dir(slug);
     secure_dir(&dir)?;
     let bytes = serde_json::to_vec_pretty(rec)
         .map_err(|e| AppError::service(format!("序列化 L1 缓存失败：{e}")))?;
@@ -109,6 +114,10 @@ pub fn save_l1(paths: &RootPaths, rec: &CachedL1Record, max_mb: u64) -> Result<(
     touch_entry(&dir);
     let _ = enforce_quota(paths, max_mb);
     Ok(())
+}
+
+pub fn save_l1(paths: &RootPaths, rec: &CachedL1Record, max_mb: u64) -> Result<(), AppError> {
+    save_l1_at_slug(paths, &rec.canonical_slug, rec, max_mb)
 }
 
 pub fn has_l2(paths: &RootPaths, slug: &str) -> bool {

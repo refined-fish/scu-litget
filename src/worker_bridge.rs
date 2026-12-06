@@ -593,6 +593,11 @@ pub async fn invoke_worker(
         .and_then(Value::as_str)
         .unwrap_or("机构通道页面处理未成功。")
         .to_string();
+    let err_reason = resp
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let diag = FetchDiag {
         url: resp
             .get("url")
@@ -637,10 +642,10 @@ pub async fn invoke_worker(
             retry_after_sec: None,
         }),
         "human_verification_required" => {
-            let hint = if has_desktop_gui() {
-                "目标站点要求完成访问验证；请在桌面终端运行相同命令并附带 `--headed`，在可见浏览器窗口中完成一次验证后重试。"
+            let hint = if err_reason == "gui_unavailable" {
+                "目标站点要求人工访问验证，但当前运行环境无法拉起可视化窗口，已快速失败；请在具备图形界面的终端运行 `--headed` 后重试。"
             } else {
-                "目标站点要求完成人工访问验证，当前处于无图形环境，已按策略快速失败。"
+                "目标站点要求完成访问验证；程序已尝试在可用环境中拉起可视窗口，请在窗口中完成验证后重试。"
             };
             Err(AppError::VerificationRequired {
                 message: msg,
@@ -654,14 +659,24 @@ pub async fn invoke_worker(
             hint: Some("请运行 `scu-litget doctor` 查看环境检查详情或执行 `scu-litget init`。".to_string()),
             details: None,
         }),
-        _ => Err(AppError::Service {
-            message: msg,
-            hint: Some(
+        _ => {
+            let service_hint = if diag.challenge_type.as_deref() == Some("cf_origin_unreachable") {
+                "目标站点的 Cloudflare 源站连接失败（WebVPN/CARSI 映射可能不可达），非人工验证可解决；请稍后重试，或运行 `scu-litget open \"<标识符>\" --carsi` 尝试 CARSI 通道。"
+            } else if diag.challenge_type.as_deref() == Some("access_blocked") {
+                "目标站点返回硬性访问限制页（非可点击验证），可能是出版商 WAF、订阅或通道限制；请稍后重试，或运行 `scu-litget open \"<标识符>\"` / `--carsi` 人工确认通道。"
+            } else if diag.scu_channel.as_deref() == Some("carsi") {
                 "若首次访问该 CARSI 出版商需机构授权确认，可在桌面终端运行 `scu-litget open \"<标识符>\" --carsi`。"
-                    .to_string(),
-            ),
-            diag: Some(diag),
-        }),
+            } else if diag.http_status == Some(403) {
+                "目标站点返回 HTTP 403 访问限制；可在桌面终端附带 `--headed` 运行，或执行 `scu-litget open \"<标识符>\"`（支持 CARSI 的出版商可加 `--carsi`）建立会话后重试。"
+            } else {
+                "请检查 `error.details` 中的 URL 与阶段信息；桌面环境可执行 `scu-litget open \"<标识符>\"` 排查页面状态。"
+            };
+            Err(AppError::Service {
+                message: msg,
+                hint: Some(service_hint.to_string()),
+                diag: Some(diag),
+            })
+        }
     }
 }
 

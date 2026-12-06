@@ -222,6 +222,21 @@ fn section_matches_terms(title: &str, terms: &[String]) -> bool {
     {
         return true;
     }
+    if terms.iter().any(|term| term.contains("method") || term == "protocol")
+        && (low_t.contains("experimental section")
+            || low_t.contains("experimental procedure")
+            || low_t.contains("experimental model")
+            || low_t.contains("materials and"))
+    {
+        return true;
+    }
+    if terms.iter().any(|term| term == "code" || term.contains("code avail"))
+        && (low_t.contains("code availability")
+            || low_t.contains("data and code")
+            || low_t.contains("software"))
+    {
+        return true;
+    }
     false
 }
 

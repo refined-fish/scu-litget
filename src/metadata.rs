@@ -74,10 +74,18 @@ fn dedup_http_urls(candidates: Vec<Option<String>>) -> Vec<String> {
     out
 }
 
-async fn fetch_json(client: &reqwest::Client, url: &str, query: &[(&str, String)]) -> Option<Value> {
+async fn fetch_json_with_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    query: &[(&str, String)],
+    req_timeout: Option<Duration>,
+) -> Option<Value> {
     let mut req = client.get(url);
     if !query.is_empty() {
         req = req.query(query);
+    }
+    if let Some(t) = req_timeout {
+        req = req.timeout(t);
     }
     let resp = req.send().await.ok()?;
     if resp.status().as_u16() != 200 {
@@ -89,6 +97,10 @@ async fn fetch_json(client: &reqwest::Client, url: &str, query: &[(&str, String)
     } else {
         None
     }
+}
+
+async fn fetch_json(client: &reqwest::Client, url: &str, query: &[(&str, String)]) -> Option<Value> {
+    fetch_json_with_timeout(client, url, query, None).await
 }
 
 async fn query_openalex(client: &reqwest::Client, parsed: &ParsedIdentifier) -> Option<Value> {
@@ -133,7 +145,7 @@ async fn query_epmc(client: &reqwest::Client, parsed: &ParsedIdentifier) -> Opti
     } else {
         return None;
     };
-    let data = fetch_json(
+    let data = fetch_json_with_timeout(
         client,
         "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
         &[
@@ -142,6 +154,7 @@ async fn query_epmc(client: &reqwest::Client, parsed: &ParsedIdentifier) -> Opti
             ("format", "json".to_string()),
             ("pageSize", "1".to_string()),
         ],
+        Some(Duration::from_secs(7)),
     )
     .await?;
     data.get("resultList")?
@@ -238,6 +251,33 @@ fn extract_pii_from_crossref(cr: &Value) -> Option<String> {
     None
 }
 
+fn infer_publisher_url_from_doi(doi: &str) -> Option<String> {
+    let clean = doi.trim();
+    let low = clean.to_lowercase();
+    if let Some(rest) = clean.get(8..).filter(|_| low.starts_with("10.1038/")) {
+        return Some(format!("https://www.nature.com/articles/{rest}"));
+    }
+    if low.starts_with("10.1007/") {
+        return Some(format!("https://link.springer.com/article/{clean}"));
+    }
+    if low.starts_with("10.1126/") {
+        return Some(format!("https://www.science.org/doi/{clean}"));
+    }
+    if low.starts_with("10.1021/") {
+        return Some(format!("https://pubs.acs.org/doi/{clean}"));
+    }
+    if low.starts_with("10.1002/") || low.starts_with("10.1111/") {
+        return Some(format!("https://onlinelibrary.wiley.com/doi/{clean}"));
+    }
+    if low.starts_with("10.1073/") {
+        return Some(format!("https://www.pnas.org/doi/{clean}"));
+    }
+    if low.starts_with("10.1056/") {
+        return Some(format!("https://www.nejm.org/doi/full/{clean}"));
+    }
+    None
+}
+
 /// Resolve L1 paper metadata and SCU routing plan, backed by idempotent local cache (`<ROOT>/cache/<slug>/meta.json`).
 pub async fn resolve_paper_l1(
     raw_identifier: &str,
@@ -248,7 +288,12 @@ pub async fn resolve_paper_l1(
     let parsed = parse_identifier(raw_identifier)?;
     if !refresh {
         if let Some(hit) = cache::load_l1(paths, &parsed.slug) {
-            return Ok((hit, true));
+            let is_stale_shell = hit.metadata.sources.is_empty()
+                && hit.metadata.title.is_empty()
+                && hit.parsed.kind != "url";
+            if !is_stale_shell {
+                return Ok((hit, true));
+            }
         }
     }
 
@@ -341,6 +386,21 @@ pub async fn resolve_paper_l1(
                     .map(ToString::to_string),
             );
         }
+        if let Some(oa_blk) = oa.get("open_access").and_then(Value::as_object) {
+            meta.is_open_access = oa_blk.get("is_oa").and_then(Value::as_bool);
+            meta.oa_status = oa_blk
+                .get("oa_status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            meta.oa_url = oa_blk
+                .get("oa_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+        }
         if let Some(inv) = oa.get("abstract_inverted_index") {
             let abs = reconstruct_openalex_abstract(inv);
             if !abs.is_empty() {
@@ -408,6 +468,15 @@ pub async fn resolve_paper_l1(
                 .get("doi")
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_string());
+        }
+        if meta.is_open_access.is_none() {
+            if let Some(oa_flag) = epmc.get("isOpenAccess").and_then(Value::as_str) {
+                if oa_flag.eq_ignore_ascii_case("Y") {
+                    meta.is_open_access = Some(true);
+                } else if oa_flag.eq_ignore_ascii_case("N") {
+                    meta.is_open_access = Some(false);
+                }
+            }
         }
     }
 
@@ -542,6 +611,11 @@ pub async fn resolve_paper_l1(
                     deduped.push(redir);
                 }
             }
+            if deduped.is_empty() {
+                if let Some(inferred) = infer_publisher_url_from_doi(doi) {
+                    deduped.push(inferred);
+                }
+            }
             deduped.push(format!("https://doi.org/{doi}"));
         }
     }
@@ -621,12 +695,16 @@ pub async fn resolve_paper_l1(
         access_plan: plan,
     };
 
-    cache::save_l1(paths, &rec, config.cache.max_mb)?;
-    // If raw input slug differed (e.g. PMID resolved to DOI), also store alias record under raw slug
-    if parsed.slug != canon {
-        let mut alias_rec = rec.clone();
-        alias_rec.canonical_slug = parsed.slug.clone();
-        let _ = cache::save_l1(paths, &alias_rec, config.cache.max_mb);
+    let should_persist = !rec.metadata.sources.is_empty()
+        || !rec.metadata.title.is_empty()
+        || rec.metadata.pii.is_some()
+        || parsed.kind == "url";
+    if should_persist {
+        cache::save_l1(paths, &rec, config.cache.max_mb)?;
+        // If raw input slug differed (e.g. PMID resolved to DOI), store alias pointer preserving true `canonical_slug`
+        if parsed.slug != canon {
+            let _ = cache::save_l1_at_slug(paths, &parsed.slug, &rec, config.cache.max_mb);
+        }
     }
 
     Ok((rec, false))
@@ -648,6 +726,13 @@ pub fn build_l1_response(paths: &RootPaths, rec: &CachedL1Record, from_cache: bo
         format!("scu-litget pdf \"{ident}\" -o ./downloads --compact"),
     ];
 
+    let mut meta_out = json!({ "next_commands": next_commands });
+    if rec.metadata.is_open_access == Some(true) {
+        meta_out["oa_notice"] = json!(
+            "Open-access article detected; prefer direct web fetch or lightweight public tools unless publisher layout PDF, high-res figures, or gated supplements are needed."
+        );
+    }
+
     crate::models::make_ok(
         json!({
             "canonical_slug": slug,
@@ -663,6 +748,9 @@ pub fn build_l1_response(paths: &RootPaths, rec: &CachedL1Record, from_cache: bo
                 "pmcid": rec.metadata.pmcid,
                 "pii": rec.metadata.pii,
                 "openalex_id": rec.metadata.openalex_id,
+                "is_open_access": rec.metadata.is_open_access,
+                "oa_status": rec.metadata.oa_status,
+                "oa_url": rec.metadata.oa_url,
                 "abstract": rec.metadata.abstract_text,
                 "landing_url": rec.metadata.landing_url,
                 "publisher_domain": rec.metadata.publisher_domain,
@@ -671,6 +759,9 @@ pub fn build_l1_response(paths: &RootPaths, rec: &CachedL1Record, from_cache: bo
             "resources_overview": {
                 "has_abstract": !rec.metadata.abstract_text.is_empty(),
                 "has_landing_url": rec.metadata.landing_url.is_some(),
+                "is_open_access": rec.metadata.is_open_access,
+                "oa_status": rec.metadata.oa_status,
+                "oa_url": rec.metadata.oa_url,
                 "scu_channel": rec.access_plan.scu_channel,
                 "carsi_auto_sso": rec.access_plan.carsi_sso_url.is_some(),
                 "l2_fulltext_cached": l2_cached,
@@ -678,6 +769,6 @@ pub fn build_l1_response(paths: &RootPaths, rec: &CachedL1Record, from_cache: bo
             },
             "access_plan": rec.access_plan,
         }),
-        Some(json!({ "next_commands": next_commands })),
+        Some(meta_out),
     )
 }

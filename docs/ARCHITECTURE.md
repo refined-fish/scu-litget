@@ -96,10 +96,11 @@
 ### 4.3 并发互斥、挑战降级与结构化失败诊断
 - **互斥串行**：涉及会话或持久浏览器的操作均受 `state/session.lock` 保护；并发冲突超时立即返回退出码 `4`（`browser_busy`）。
 - **挑战降级**：
-  - 检出动态等待型门禁（`js_interstitial_challenge`）时优先自动等待消解（默认最长 `30s`）；
-  - 检出静态访问限制（`waf_access_restricted`）或等待超时未消解时：
-    - **桌面图形可交互环境**（`has_gui && is_tty` 或显式 `--headed`）：自动降级拉起可视化浏览器窗口（`--headed`）供人工完成验证并持久化会话；
-    - **无图形环境或非交互环境（Agent / 管道调用）**：0 阻塞立即快速失败，返回退出码 `3`（`human_verification_required`）。
+  - 检出动态等待型门禁（`js_interstitial_challenge`）时优先自动等待消解，并对 Cloudflare Turnstile 尝试一次可见交互（不处理 reCAPTCHA/hCaptcha 图像题），默认最长 `30s`；
+  - 检出交互验证门禁（`interactive_verification_gate`）、静态访问限制（`waf_access_restricted`）或等待超时未消解时：
+    - **能否拉起窗口由实际 headed 启动结果决定**：不预先依赖 `has_gui` / `is_tty`；worker 实际尝试拉起可视化浏览器窗口（`--headed`），成功则等待人工完成验证并持久化会话；
+    - **headed 启动失败（无图形环境 / 服务会话 / 无窗口站权限）**：立即快速失败，返回退出码 `3`（`human_verification_required`，`reason=gui_unavailable`）；
+  - 检出硬性访问限制（`access_blocked`）或 Cloudflare 源站不可达（`cf_origin_unreachable`）时：属于不可点击的上游限制，立即以退出码 `5`（`service`）返回结构化诊断，不弹窗空等。
 - **禁止静默失败**：任何抓取失败必须返回包含 `url`、`stage`、`challenge_type`、`http_status` 与中性 `browser` 标识（`chromium-146 (engine/0.6.5)`）的结构化诊断 JSON；落盘前强制校验内容完整性，拒绝缓存空文本、门禁错误页或损坏 PDF。
 
 ### 4.4 文献三层渐进披露管线
@@ -127,7 +128,7 @@
 | `0` | — | 执行成功（`ok: true`） |
 | `1` | `input` | 标识符无法识别、参数组合非法或导出路径越界 |
 | `2` | `scu_auth_required` / `init_required` | 未完成初始化/未配凭据（非交互快速失败）、处于防锁号冷却熔断期、验证码未识别或上游要求人工二次认证 |
-| `3` | `human_verification_required` | 目标站点访问验证未自动通过且当前处于非交互或无图形环境（含 `url`、`stage`、`challenge_type`、`http_status`、`browser`） |
+| `3` | `human_verification_required` | 目标站点访问验证未自动通过，且可视窗口无法拉起或窗口内验证未完成（含 `url`、`stage`、`challenge_type`、`http_status`、`browser`；`reason=gui_unavailable` 表示环境无法拉起窗口） |
 | `4` | `environment_unavailable` / `browser_busy` / `runtime_busy` | 宿主前置环境缺失、私有运行时/浏览器内核未就绪、持久会话锁正被占用或 `upgrade` 时程序正在运行 |
 | `5` | `service` | 目标页面无可用全文/PDF、资产下载校验未通过或上游网络异常（含完整结构化诊断字段） |
 | `6` | `config` | 配置文件格式损坏或根目录权限写入失败 |

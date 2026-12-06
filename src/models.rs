@@ -314,6 +314,12 @@ pub struct PaperMetadata {
     pub pmcid: Option<String>,
     pub pii: Option<String>,
     pub openalex_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_open_access: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oa_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oa_url: Option<String>,
     pub abstract_text: String,
     pub landing_url: Option<String>,
     pub candidate_urls: Vec<String>,

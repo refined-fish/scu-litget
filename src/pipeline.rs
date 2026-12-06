@@ -127,14 +127,21 @@ async fn run_browser_action_with_auth_retry(
     ensure_scu_authenticated(paths, config, allow_auto_login, interactive).await?;
 
     let mut req = payload.clone();
-    let can_fallback_headed = !headed && interactive && has_desktop_gui();
+    // The worker capability-tests the headed launch itself: agent subprocesses are
+    // non-interactive but may still own a usable desktop session, so TTY/GUI
+    // heuristics must not decide this ahead of time. If the launch fails, the
+    // worker converts the challenge into a fast `human_verification_required` exit.
+    let can_fallback_headed = !headed;
     req["headed"] = json!(headed || !config.browser.headless);
     req["can_fallback_headed"] = json!(can_fallback_headed);
     req["challenge_wait_sec"] = json!(config.browser.challenge_wait_sec);
     req["timeout_sec"] = json!(config.browser.timeout_sec);
 
+    // Headless attempt + one headed fallback (up to 120s of human time) can both
+    // perform multiple navigations; keep enough headroom so the fallback window
+    // is not killed before the human can finish.
     let worker_timeout = Duration::from_secs_f64(
-        config.browser.timeout_sec * 3.0 + config.browser.challenge_wait_sec + 130.0,
+        config.browser.timeout_sec * 4.0 + config.browser.challenge_wait_sec + 140.0,
     );
 
     match invoke_worker(paths, req.clone(), worker_timeout).await {

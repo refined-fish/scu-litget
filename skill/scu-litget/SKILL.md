@@ -16,7 +16,7 @@ description: >-
 - **Required Input**: A concrete article landing URL, DOI (e.g. `10.1038/s41586-024-07487-w`), PMID, PMCID, or Elsevier PII.
 - **Strict Exclusions**:
   - Do **NOT** use for keyword search, literature discovery, or citation exploration.
-  - Do **NOT** call for **known Open Access (OA) articles** — institutional browser sessions have higher latency; always prefer lightweight public tools for OA papers.
+  - Do **NOT** call when target content is already accessible via standard web fetch or public literature tools (**known Open Access (OA) articles**) — institutional browser sessions have higher latency; invoke `scu-litget` only when institutional subscription access is required (or check `scu-litget info "<id>" --compact` -> `resources_overview.is_open_access` if uncertain).
 
 ---
 
@@ -133,7 +133,7 @@ All commands write pure UTF-8 JSON to `stdout` (logs/prompts go only to `stderr`
     "meta": { "next_commands": ["..."] }
   }
   ```
-  - **L1 (`info`) `data`**: `canonical_slug`, `cached`, `parsed`, `metadata` (`title`, `authors`, `journal`, `year`, `doi`, `pmid`, `pmcid`, `pii`, `abstract`, `landing_url`, `publisher_domain`), `resources_overview` (`has_abstract`, `scu_channel`, `l2_fulltext_cached`, `l3_handles_cached`), `access_plan`.
+  - **L1 (`info`) `data`**: `canonical_slug`, `cached`, `parsed`, `metadata` (`title`, `authors`, `journal`, `year`, `doi`, `pmid`, `pmcid`, `pii`, `is_open_access`, `oa_status`, `oa_url`, `abstract`, `landing_url`, `publisher_domain`), `resources_overview` (`has_abstract`, `is_open_access`, `oa_status`, `oa_url`, `scu_channel`, `l2_fulltext_cached`, `l3_handles_cached`), `access_plan`.
   - **L2 (`text`) `data`**: `canonical_slug`, `tier`, `source`, `exported_markdown_path`, `content`, `render` (`outline`, `total_lines`, `total_chars`, `section_count`, `sections` or `start_line`/`end_line`/`has_more`, `truncated`, `available_sections`), `metadata`.
   - **L3 (`assets`) `data`**:
     - `mode == "probe"`: `canonical_slug`, `cached`, `total`, `pdf`, `figures`, `supplements`, `other` (each item has `id`, `kind`, `name`, `label`, `caption`, `url`), `metadata`.
@@ -152,13 +152,14 @@ All commands write pure UTF-8 JSON to `stdout` (logs/prompts go only to `stderr`
 | :--- | :--- | :--- |
 | `1` | `input` | Fix malformed identifier, conflicting flags, or invalid output path. |
 | `2` | `init_required` / `scu_auth_required` | Ask the user to run `scu-litget init` or `scu-litget auth login` once in an interactive terminal, then retry. |
-| `3` | `human_verification_required` | Ask the user on a desktop machine to run the command once with `--headed` in an interactive terminal, then retry. |
+| `3` | `human_verification_required` | If the tool launched a visible window, ask the user to complete the verification there and retry; if `reason=gui_unavailable`, ask the user to run the command once with `--headed` on a desktop machine, then retry. |
 | `4` | `browser_busy` / `environment_unavailable` | If `browser_busy`, wait for the active command to finish and run sequentially; if `environment_unavailable`, run `scu-litget doctor --compact` or ask the user to run `scu-litget init`. |
 | `5` | `service` | Inspect `error.details` (`url`, `stage`, `http_status`); if first-time CARSI sign-in is needed, ask the user on a desktop machine to run `scu-litget open "<id>" --carsi` once. |
 | `6` | `config` | Ask the user to inspect `<ROOT>/config.json` syntax or permissions. |
 
 ## 4. Operational Rules for Agents
 
-1. **Start shallow**: Run `info` (L1) first if title/abstract suffices; run `text` (L2 outline) before slicing `--lines` or `--sections`; use `--full` only when the entire article text is required.
-2. **Never run browser commands in parallel**: `text` (on cache miss), `assets`, `pdf`, and `open` acquire a single session mutex. Always wait for one command to exit before invoking the next.
-3. **Fallback on section name mismatch**: If `text --sections` returns `section_count == 0`, read `data.render.available_sections` and slice using `--lines`.
+1. **Institutional-access fallback only**: First attempt to retrieve literature or facts via existing public tools or direct web queries. Invoke `scu-litget` only when public access is insufficient (subscription-gated full text, embargoed articles, publisher-only PDFs, high-res figures, or restricted supplementary files).
+2. **Start shallow**: Run `info` (L1) first if title/abstract or OA routing check suffices; run `text` (L2 outline) before slicing `--lines` or `--sections`; use `--full` only when the entire article text is required.
+3. **Never run browser commands in parallel**: `text` (on cache miss), `assets`, `pdf`, and `open` acquire a single session mutex. Always wait for one command to exit before invoking the next.
+4. **Fallback on section name mismatch**: If `text --sections` returns `section_count == 0`, read `data.render.available_sections` and slice using `--lines`.

@@ -366,6 +366,29 @@ fn test_l2_markdown_toc_slicing_and_l3_boundary_safe_filtering() {
     assert!(!sec_md.contains("## Discussion"));
     assert_eq!(sec_meta["section_count"], 1);
 
+    // Synonym matching: searching "Methods,Code" matches "Experimental Procedures" and "Code availability"
+    let syn_md = format!(
+        "# Algo Study\n\n## Experimental Procedures\n\n{}\n\n## Code availability\n\n{}",
+        "Wet-lab steps. ".repeat(15),
+        "GitHub repo at https://example.org/repo. ".repeat(10)
+    );
+    let (syn_out, syn_meta) = render_markdown_document_view(
+        &syn_md,
+        "scu_webvpn_html",
+        "Algo Study",
+        0,
+        false,
+        Some(&["Methods".to_string(), "Code".to_string()]),
+        None,
+        None,
+        "",
+        true,
+    )
+    .unwrap();
+    assert_eq!(syn_meta["section_count"], 2);
+    assert!(syn_out.contains("## Experimental Procedures"));
+    assert!(syn_out.contains("## Code availability"));
+
     // Asset boundary matching: "Figure 1" must match fig-1, NOT Figure 11 or Extended Data Fig. 1
     let items = vec![
         AssetItem {

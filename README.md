@@ -113,7 +113,7 @@ bash ./scripts/install.sh --local [--skip-init] [--browser=install|skip|none]
 | `SCU_LITGET_PASSWORD` | 非落盘方式提供川大统一身份认证密码（全程脱敏不回显）。 |
 | `SCU_LITGET_OUTPUT_DIR` | 覆盖默认文件导出目录（优先级高于 `config.json` 中的 `default_output_dir`，低于命令行 `-o`）。 |
 | `SCU_LITGET_SKILL_DIR` | 覆盖全局受管 Skill 的默认部署路径（默认 `~/.agents/skills/scu-litget`）。 |
-| `SCU_LITGET_GUI` | 强制指定当前环境是否具备桌面图形界面（`1`/`true` 视为有桌面，`0`/`false` 视为无桌面）。 |
+| `SCU_LITGET_GUI` | 强制指定当前环境是否具备桌面图形界面（`1`/`true` 视为有桌面，`0`/`false` 视为无桌面；用于 `doctor`/`open` 判断，headed 兜底以实际窗口启动结果为准）。 |
 
 ---
 
@@ -316,7 +316,7 @@ scu-litget uninstall [--yes] [--compact]
 | `0` | — | 执行成功（`ok: true`）。 |
 | `1` | `input` | 文献标识符无法识别、命令行参数冲突或导出路径越界。 |
 | `2` | `init_required` / `scu_auth_required` | 尚未初始化凭据（非交互环境立即快速失败）、处于防锁号冷却熔断期、验证码需人工输入或上游要求二次验证。 |
-| `3` | `human_verification_required` | 目标出版商站点要求人工访问验证，且当前处于非交互或无图形环境（桌面终端可加 `--headed` 完成验证）。 |
+| `3` | `human_verification_required` | 目标出版商站点要求人工访问验证，且可视窗口无法拉起或窗口内验证未完成（`reason=gui_unavailable` 表示当前运行环境无法拉起窗口；可在具备图形界面的终端加 `--headed` 重试）。 |
 | `4` | `environment_unavailable` / `browser_busy` / `runtime_busy` / `gui_unavailable` | 宿主前置环境缺失、私有浏览器内核未安装、会话互斥锁正被占用、`upgrade` 时程序正在运行或无桌面环境调用 `open`。 |
 | `5` | `service` | 目标页面无可用全文/PDF、资产下载校验未通过或上游网络异常（附带 URL、阶段与 HTTP 状态码诊断信息）。 |
 | `6` | `config` | `config.json` 格式损坏、误含明文凭据字段或根目录权限无法写入。 |
