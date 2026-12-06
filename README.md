@@ -50,7 +50,7 @@ scu-litget init --force  # 更新已保存的学工号或密码
 
 ## 使用方法
 
-所有命令向标准输出打印 UTF-8 JSON；加 `--compact` 输出单行 JSON，便于 AI Agent 解析。
+所有命令向标准输出打印 UTF-8 JSON；加 `--compact` 输出单行 JSON，便于 AI Agent 解析。涉及持久化浏览器会话的命令（`pdf`、`text`、`assets`、`open`）共享同一配置目录锁，请串行执行，切勿并发调用。
 
 ```powershell
 # 解析出版商元数据与川大通道路由（WebVPN / CARSI）
@@ -63,9 +63,10 @@ scu-litget pdf "10.1038/s41586-024-07487-w" -o .\downloads --compact
 scu-litget text "10.1038/s41586-024-07487-w" --outline -o .\downloads --compact
 scu-litget text "10.1038/s41586-024-07487-w" --sections "Abstract,Discussion" --max-chars 20000 -o .\downloads --compact
 
-# 探测并下载高清原图与补充材料
-scu-litget assets "PMC7759461" --probe --compact
+# 探测并按需下载高清原图与补充材料
+scu-litget assets "PMC7759461" --probe -o .\downloads --compact
 scu-litget assets "PMC7759461" --download --types figures,supplements -o .\downloads --compact
+scu-litget assets "PMC7759461" --download --types figures --names "Figure 1,Fig. 2" -o .\downloads --compact
 
 # 桌面环境打开可见浏览器完成首次 CARSI 机构选择或人机验证
 scu-litget open "10.1126/science.xxxxxx" --carsi

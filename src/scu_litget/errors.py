@@ -7,6 +7,10 @@ class BrowserUnavailableError(RuntimeError):
     """Raised when CloakBrowser (or its kernel) is not installed or cannot start."""
 
 
+class BrowserBusyError(BrowserUnavailableError):
+    """Raised when the persistent browser profile lock is held by another scu-litget process."""
+
+
 class ScuAuthRequiredError(RuntimeError):
     """Raised when the SCU institutional session is missing/expired and cannot be renewed here.
 

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "scu-litget"
-version = "0.6.0"
+version = "0.6.1"
 description = "Sichuan University (SCU) institutional literature retrieval CLI & AI Agent skill (WebVPN/CARSI, CloakBrowser 0.6.5, direct IDaaS login)."
 readme = "README.md"
 license = { file = "LICENSE" }

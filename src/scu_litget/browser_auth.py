@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 from filelock import FileLock, Timeout
 
 from .config import AppConfig
-from .errors import BrowserUnavailableError
+from .errors import BrowserBusyError, BrowserUnavailableError
 from .gates import classify_gate_signals
 from .session_store import load_storage_state, save_storage_state
 
@@ -88,8 +88,7 @@ async def open_browser_context(
         import cloakbrowser  # type: ignore[import-not-found]
     except Exception:
         raise BrowserUnavailableError(
-            "未安装 CloakBrowser 0.6.5。请运行安装脚本或 `uv tool install \"scu-lit[cloak]\"`，"
-            "并执行 `python -m cloakbrowser install` 下载内核。"
+            "未安装 CloakBrowser 0.6.5。请运行 `scu-litget setup`（或执行 `python -m cloakbrowser install`）下载内核。"
         ) from None
 
     config.ensure_data_dir()
@@ -102,7 +101,7 @@ async def open_browser_context(
     if isinstance(info, dict) and not info.get("installed"):
         raise BrowserUnavailableError(
             "CloakBrowser 0.6.5 内核尚未安装到私有缓存；请运行 "
-            "`python -m cloakbrowser install`，或重新运行安装脚本。"
+            "`scu-litget setup` 或 `python -m cloakbrowser install`。"
         )
     profile_lock = FileLock(
         str(config.browser_profile_dir) + ".lock",
@@ -117,8 +116,8 @@ async def open_browser_context(
             await asyncio.to_thread(profile_lock.acquire)
             acquired = True
         except Timeout:
-            raise BrowserUnavailableError(
-                "CloakBrowser 配置目录正被另一个 litget 进程使用；请等待其结束后重试。"
+            raise BrowserBusyError(
+                "持久化浏览器配置目录正被另一个 `scu-litget` 进程使用；请等待其结束后串行重试（切勿并发调用抓取命令）。"
             ) from None
 
         launch_kwargs: dict[str, Any] = {

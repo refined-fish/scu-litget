@@ -17,7 +17,12 @@ from bs4 import BeautifulSoup
 from .config import CARSI_DS_URL, AppConfig
 from .errors import FetchFailedError, HumanVerificationRequiredError, ScuAuthRequiredError
 from .models import AccessPlan, PaperMetadata
-from .pdf import extract_markdown_from_pdf, validate_pdf_bytes, validate_pdf_file
+from .pdf import (
+    extract_raw_markdown_from_pdf,
+    render_pdf_markdown_view,
+    validate_pdf_bytes,
+    validate_pdf_file,
+)
 from .session_store import load_site_list_cache
 from .webvpn import to_webvpn_url
 
@@ -510,6 +515,157 @@ def _extract_article_html_sections(html_text: str, meta: PaperMetadata) -> list[
     return sections
 
 
+_FULL_MD_MARKER_RE = re.compile(
+    r"^<!--\s*scu-litget:full-markdown\s+source=(\S+?)(?:\s+pages=(\d+))?\s*-->\s*$",
+    re.MULTILINE,
+)
+
+
+def _matches_html_section(sec_title: str, terms: list[str]) -> bool:
+    low_t = sec_title.lower()
+    if any(term in low_t for term in terms):
+        return True
+    # Nature/Springer labels the opening body section "Main" instead of "Introduction".
+    if low_t == "main" and any("intro" in term or term == "main" for term in terms):
+        return True
+    return False
+
+
+def _render_html_sections_view(
+    doc_title: str,
+    sections: list[tuple[str, str]],
+    *,
+    source: str,
+    url: str = "",
+    outline: bool = False,
+    sections_filter: list[str] | None = None,
+    max_chars: int | None = None,
+    cached: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    terms = [s.strip().lower() for s in (sections_filter or []) if s.strip()]
+    filtered = [(t, b) for t, b in sections if _matches_html_section(t, terms)] if terms else sections
+    md_lines = [f"# {doc_title or 'Article'}", ""]
+
+    if outline:
+        out_sections = [(t, b) for t, b in filtered]
+        md_lines.extend(["## Outline", ""])
+        md_lines.extend(f"- {t} (~{len(b)} chars)" for t, b in out_sections)
+        full_md = "\n".join(md_lines).strip() + "\n"
+        meta_out: dict[str, Any] = {
+            "source": source,
+            "outline": True,
+            "section_count": len(out_sections),
+            "truncated": False,
+        }
+        if url:
+            meta_out["url"] = url
+        if cached:
+            meta_out["cached"] = True
+        return full_md, meta_out
+
+    for t, b in filtered:
+        md_lines.extend([f"## {t}", "", b, ""])
+    full_md = "\n".join(md_lines).strip() + "\n"
+    returned_md, truncated = full_md, False
+    if max_chars is not None and len(returned_md) > max_chars:
+        returned_md = returned_md[:max_chars].rstrip() + "\n\n...[truncated]\n"
+        truncated = True
+    meta_out = {
+        "source": source,
+        "outline": False,
+        "section_count": len(filtered),
+        "truncated": truncated,
+        "char_count": len(returned_md),
+    }
+    if url:
+        meta_out["url"] = url
+    if cached:
+        meta_out["cached"] = True
+    return returned_md, meta_out
+
+
+def _parse_cached_html_sections(body_md: str, fallback_title: str) -> tuple[str, list[tuple[str, str]]]:
+    doc_title = fallback_title or "Article"
+    sections: list[tuple[str, str]] = []
+    curr_sec: str | None = None
+    curr_lines: list[str] = []
+
+    for line in body_md.splitlines():
+        if line.startswith("# ") and curr_sec is None and not sections:
+            doc_title = line[2:].strip() or doc_title
+            continue
+        if line.startswith("## "):
+            if curr_sec is not None:
+                sec_body = "\n".join(curr_lines).strip()
+                if sec_body:
+                    sections.append((curr_sec, sec_body))
+            curr_sec = line[3:].strip()
+            curr_lines = []
+        elif curr_sec is not None:
+            curr_lines.append(line)
+
+    if curr_sec is not None:
+        sec_body = "\n".join(curr_lines).strip()
+        if sec_body:
+            sections.append((curr_sec, sec_body))
+    return doc_title, sections
+
+
+def load_cached_markdown_view(
+    md_path: Path,
+    pdf_path: Path | None,
+    *,
+    fallback_title: str = "",
+    outline: bool = False,
+    sections_filter: list[str] | None = None,
+    max_chars: int | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Return a rendered view from a verified full-text Markdown cache on disk, or None."""
+    if not md_path.is_file():
+        return None
+    try:
+        raw_text = md_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    m = _FULL_MD_MARKER_RE.search(raw_text)
+    if not m:
+        return None
+    source = m.group(1)
+    pages = int(m.group(2)) if m.group(2) else 0
+    clean_body = _FULL_MD_MARKER_RE.sub("", raw_text).strip()
+    if len(clean_body) < 200:
+        return None
+
+    if source == "pdf_markdown" or source.endswith("+pdf_markdown"):
+        md_out, md_meta = render_pdf_markdown_view(
+            clean_body,
+            total_pages=pages,
+            outline=outline,
+            sections_filter=sections_filter,
+            max_chars=max_chars,
+        )
+        md_meta["source"] = source
+        md_meta["cached"] = True
+        if pdf_path is not None and pdf_path.is_file():
+            md_meta["pdf_path"] = str(pdf_path.resolve())
+        return md_out, md_meta
+
+    doc_title, sections = _parse_cached_html_sections(clean_body, fallback_title)
+    if not sections:
+        return None
+    # Match original HTML outline behavior where synthesized metadata Abstract was omitted in outline mode.
+    return _render_html_sections_view(
+        doc_title,
+        sections,
+        source=source,
+        outline=outline,
+        sections_filter=sections_filter,
+        max_chars=max_chars,
+        cached=True,
+    )
+
+
 async def fetch_institutional_text(
     meta: PaperMetadata,
     plan: AccessPlan,
@@ -522,7 +678,18 @@ async def fetch_institutional_text(
     max_chars: int | None = None,
     headed: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Fetch full text via the SCU channel: authenticated article HTML first, else PDF -> Markdown."""
+    """Fetch full text via the SCU channel: cached full Markdown first, else HTML -> PDF -> Markdown."""
+    cached = load_cached_markdown_view(
+        md_path,
+        pdf_path,
+        fallback_title=meta.title,
+        outline=outline,
+        sections_filter=sections_filter,
+        max_chars=max_chars,
+    )
+    if cached is not None:
+        return cached
+
     dom_sections: list[tuple[str, str]] = []
     final_page_url = ""
     try:
@@ -532,61 +699,58 @@ async def fetch_institutional_text(
         dom_sections = []
 
     if dom_sections:
-        md_lines = [f"# {meta.title or 'Article'}", ""]
-        terms = [s.strip().lower() for s in (sections_filter or []) if s.strip()]
+        html_source = _source_name(plan.scu_channel, "html")
         has_dom_abstract = any(t.strip().lower() == "abstract" for t, _ in dom_sections)
-        wants_abstract = not terms or any("abstract" in term or term in "abstract" for term in terms)
-        if meta.abstract and not has_dom_abstract and wants_abstract and not outline:
-            md_lines.extend(["## Abstract", "", meta.abstract, ""])
+        full_sections = list(dom_sections)
+        if meta.abstract and not has_dom_abstract:
+            full_sections.insert(0, ("Abstract", meta.abstract))
 
-        def _matches_section(sec_title: str) -> bool:
-            low_t = sec_title.lower()
-            if any(term in low_t for term in terms):
-                return True
-            # Nature/Springer labels the opening body section "Main" instead of "Introduction".
-            if low_t == "main" and any("intro" in term or term == "main" for term in terms):
-                return True
-            return False
-
-        filtered = [(t, b) for t, b in dom_sections if _matches_section(t)] if terms else dom_sections
+        doc_title = meta.title or "Article"
+        disk_lines = [
+            f"# {doc_title}",
+            "",
+            f"<!-- scu-litget:full-markdown source={html_source} -->",
+            "",
+        ]
+        for t, b in full_sections:
+            disk_lines.extend([f"## {t}", "", b, ""])
         md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text("\n".join(disk_lines).strip() + "\n", encoding="utf-8")
 
-        if outline:
-            md_lines.extend(["## Outline", ""])
-            md_lines.extend(f"- {t} (~{len(b)} chars)" for t, b in filtered)
-            full_md = "\n".join(md_lines).strip() + "\n"
-            md_path.write_text(full_md, encoding="utf-8")
-            return full_md, {
-                "source": _source_name(plan.scu_channel, "html"),
-                "url": final_page_url,
-                "outline": True,
-                "section_count": len(filtered),
-                "truncated": False,
-            }
+        return _render_html_sections_view(
+            doc_title,
+            full_sections,
+            source=html_source,
+            url=final_page_url,
+            outline=outline,
+            sections_filter=sections_filter,
+            max_chars=max_chars,
+        )
 
-        for t, b in filtered:
-            md_lines.extend([f"## {t}", "", b, ""])
-        full_md = "\n".join(md_lines).strip() + "\n"
-        md_path.write_text(full_md, encoding="utf-8")
-        returned_md, truncated = full_md, False
-        if max_chars is not None and len(returned_md) > max_chars:
-            returned_md = returned_md[:max_chars].rstrip() + "\n\n...[truncated]\n"
-            truncated = True
-        return returned_md, {
-            "source": _source_name(plan.scu_channel, "html"),
-            "url": final_page_url,
-            "outline": False,
-            "section_count": len(filtered),
-            "truncated": truncated,
-            "char_count": len(returned_md),
+    ok_pdf, pages_pdf, _ = validate_pdf_file(pdf_path)
+    if ok_pdf:
+        pdf_info: dict[str, Any] = {
+            "pdf_path": str(pdf_path.resolve()),
+            "page_count": pages_pdf,
+            "source": "local_cache",
         }
+    else:
+        pdf_info = await fetch_institutional_pdf(meta, plan, pdf_path, config, headed=headed)
 
-    pdf_info = await fetch_institutional_pdf(meta, plan, pdf_path, config, headed=headed)
-    md_out, md_meta = extract_markdown_from_pdf(
-        pdf_path, outline=outline, sections_filter=sections_filter, max_chars=max_chars
+    raw_md, total_pages = extract_raw_markdown_from_pdf(pdf_path)
+    pdf_md_source = f"{pdf_info['source']}+pdf_markdown"
+    if raw_md:
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        disk_pdf_md = f"<!-- scu-litget:full-markdown source={pdf_md_source} pages={total_pages} -->\n\n{raw_md}\n"
+        md_path.write_text(disk_pdf_md, encoding="utf-8")
+
+    md_out, md_meta = render_pdf_markdown_view(
+        raw_md,
+        total_pages=total_pages,
+        outline=outline,
+        sections_filter=sections_filter,
+        max_chars=max_chars,
     )
-    md_path.parent.mkdir(parents=True, exist_ok=True)
-    md_path.write_text(md_out, encoding="utf-8")
     md_meta["pdf_path"] = pdf_info["pdf_path"]
-    md_meta["source"] = f"{pdf_info['source']}+pdf_markdown"
+    md_meta["source"] = pdf_md_source
     return md_out, md_meta

@@ -68,14 +68,8 @@ def _split_markdown_sections(full_md: str) -> list[tuple[str, str]]:
     return sections
 
 
-def extract_markdown_from_pdf(
-    pdf_path: Path,
-    *,
-    outline: bool = False,
-    sections_filter: list[str] | None = None,
-    max_chars: int | None = None,
-) -> tuple[str, dict[str, Any]]:
-    """Convert a PDF file to page-anchored Markdown with outline/section/char-budget support."""
+def extract_raw_markdown_from_pdf(pdf_path: Path) -> tuple[str, int]:
+    """Extract full page-anchored Markdown and total page count from a local PDF file."""
     page_md_blocks: list[str] = []
     total_pages = 0
 
@@ -99,7 +93,18 @@ def extract_markdown_from_pdf(
                 if txt:
                     page_md_blocks.append(f"## Page {idx}\n\n{txt}")
 
-    raw_md = "\n\n".join(page_md_blocks).strip()
+    return "\n\n".join(page_md_blocks).strip(), total_pages
+
+
+def render_pdf_markdown_view(
+    raw_md: str,
+    *,
+    total_pages: int = 0,
+    outline: bool = False,
+    sections_filter: list[str] | None = None,
+    max_chars: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Slice a full PDF Markdown string into outline, filtered sections, or character-budgeted view."""
     terms = [s.strip().lower() for s in (sections_filter or []) if s.strip()]
     sec_list = _split_markdown_sections(raw_md)
 
@@ -138,3 +143,21 @@ def extract_markdown_from_pdf(
         "truncated": truncated,
         "char_count": len(md_out),
     }
+
+
+def extract_markdown_from_pdf(
+    pdf_path: Path,
+    *,
+    outline: bool = False,
+    sections_filter: list[str] | None = None,
+    max_chars: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Convert a PDF file to page-anchored Markdown with outline/section/char-budget support."""
+    raw_md, total_pages = extract_raw_markdown_from_pdf(pdf_path)
+    return render_pdf_markdown_view(
+        raw_md,
+        total_pages=total_pages,
+        outline=outline,
+        sections_filter=sections_filter,
+        max_chars=max_chars,
+    )

@@ -81,10 +81,10 @@
 | `auth.py` | 会话状态机、文件锁防并发登录、密码错误 300s 冷却保护、中途过期自动重登重试 |
 | `session_store.py` | `storage_state.json` Cookie 合并与 `idaas_token.json` 令牌持久化 |
 | `webvpn.py` | 川大 WebVPN v2 主机名编解码与白名单 ACL 缓存探测 |
-| `identifiers.py` / `metadata.py` | 标识符解析归一化与出版商落地页/PII 定位 |
-| `browser_auth.py` / `gates.py` | CloakBrowser `0.6.5` 持久上下文（禁用自动更新提示）、反爬挑战与登录门禁分类检测 |
-| `institutional.py` | 机构通道 PDF 多策略获取（含中间页跳转解析）与 HTML/PDF 章节级 Markdown 提取 |
-| `assets.py` | 出版商高清原图 URL 升级探测、补充材料识别、选择性下载与本地 PDF 内嵌图兜底 |
+| `identifiers.py` / `metadata.py` | 标识符解析归一化、跨标识规范缓存键（`canonical_slug`）与出版商落地页/PII 定位 |
+| `browser_auth.py` / `gates.py` | CloakBrowser `0.6.5` 持久上下文（禁用自动更新提示、互斥会话锁冲突识别）、反爬挑战与登录门禁分类检测 |
+| `institutional.py` | 机构通道 PDF 多策略获取（含中间页跳转解析与本地校验缓存复用）及 HTML/PDF 完整 Markdown 缓存与章节级提取 |
+| `assets.py` | 出版商高清原图 URL 升级探测、补充材料识别、单次浏览器会话探测与选择性下载合并、本地 PDF 内嵌图兜底 |
 | `pdf.py` | PDF 魔数与页数校验、`pymupdf4llm` 页面锚点 Markdown 提取（屏蔽标准输出杂音） |
 | `environment.py` / `setup_env.py` | 平台/GUI/Linux 依赖检测、Skill 受管安装卸载（清理旧 `literature-retrieval` 受管副本）、CLI 内置升级与一步自卸载（调度 `uv` 重建/移除环境，含 Windows 活动句柄无锁转移）、`doctor` 诊断 |
 | `errors.py` / `models.py` | 结构化异常（含 URL、挑战类型、浏览器标识、HTTP 状态码）与标准 JSON 信封 |
@@ -121,6 +121,6 @@
 | `1` | `input` | 标识符无法识别、超出职责范围（如 arXiv）或命令行参数错误 |
 | `2` | `scu_auth_required` | 未初始化凭据、密码冷却中、OCR 未能识别或上游要求人工二次认证 |
 | `3` | `human_verification_required` | 目标出版商反爬挑战未自动通过（返回 `url`、`challenge_type`、`browser`、`http_status`） |
-| `4` | `browser_unavailable` / `gui_unavailable` / `uv_unavailable` | CloakBrowser 内核未安装、`uv` 缺失或无桌面环境调用可视化命令 |
+| `4` | `browser_unavailable` / `browser_busy` / `gui_unavailable` / `uv_unavailable` | CloakBrowser 内核未安装、持久浏览器会话锁正被占用、`uv` 缺失或无桌面环境调用可视化命令 |
 | `5` | `service` | 出版商页面无可用 PDF 或上游网络异常（含 HTTP 状态与 URL 诊断信息） |
 | `6` | `config` / `config_write_failed` | 配置文件损坏或权限无法写入 |

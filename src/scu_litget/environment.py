@@ -2,7 +2,7 @@
 
 The target architecture uses CloakBrowser 0.6.5 for all browser work; there is no system Chrome /
 Edge / Playwright Chromium selection. This module only answers: is a human terminal/GUI available,
-which platform are we on, and which Linux system libraries should `litget doctor` suggest?
+which platform are we on, and which Linux system libraries should `scu-litget doctor` suggest?
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ def linux_library_hints() -> list[str]:
 
 def install_hints() -> list[str]:
     hints = [
-        "运行 `python -m cloakbrowser install` 下载 CloakBrowser 0.6.5 内核；",
+        "运行 `scu-litget setup`（或 `python -m cloakbrowser install`）下载 CloakBrowser 0.6.5 内核；",
         "确认已安装 `cloakbrowser==0.6.5` 与 `playwright==1.62.0`；",
     ]
     packages = linux_library_hints()

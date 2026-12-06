@@ -6,7 +6,7 @@ import hashlib
 import re
 from urllib.parse import unquote, urlparse
 
-from .models import ParsedIdentifier
+from .models import PaperMetadata, ParsedIdentifier
 
 _DOI_RE = re.compile(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", re.IGNORECASE)
 _PMCID_RE = re.compile(r"^(?:pmcid\s*:\s*)?(PMC\d+)$", re.IGNORECASE)
@@ -38,6 +38,20 @@ def make_safe_slug(text: str, max_len: int = 80) -> str:
 def normalize_pii(raw_pii: str) -> str:
     """Normalize Elsevier PII by removing dashes and parentheses."""
     return re.sub(r"[-()\s]", "", raw_pii.strip()).upper()
+
+
+def canonical_slug(parsed: ParsedIdentifier, meta: PaperMetadata | None = None) -> str:
+    """Build a canonical cache slug from resolved metadata (DOI > PII > PMCID > PMID > raw slug)."""
+    if meta is not None:
+        if meta.doi:
+            return make_safe_slug(_clean_doi(meta.doi))
+        if meta.pii:
+            return make_safe_slug(f"pii_{normalize_pii(meta.pii)}")
+        if meta.pmcid:
+            return make_safe_slug(meta.pmcid.strip().upper())
+        if meta.pmid:
+            return make_safe_slug(f"pmid_{meta.pmid.strip()}")
+    return parsed.slug
 
 
 def parse_identifier(raw: str) -> ParsedIdentifier:

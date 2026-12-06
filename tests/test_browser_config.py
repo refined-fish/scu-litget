@@ -12,6 +12,7 @@ import pytest
 from scu_litget import browser_auth, environment, session_store
 from scu_litget.config import AppConfig, mask_username
 from scu_litget.errors import (
+    BrowserBusyError,
     BrowserUnavailableError,
     HumanVerificationRequiredError,
     ScuAuthRequiredError,
@@ -180,3 +181,33 @@ async def test_open_browser_context_uses_cloakbrowser_persistent_api(
     assert kwargs["user_data_dir"] == str(cfg.browser_profile_dir)
     context.close.assert_awaited_once()
     assert (cfg.browser_profile_dir.parent).is_dir()
+
+
+async def test_open_browser_context_lock_timeout_raises_browser_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from filelock import Timeout
+
+    cfg = _cfg(tmp_path)
+    fake_cloak = SimpleNamespace(
+        binary_info=lambda: {"installed": True},
+        launch_persistent_context_async=AsyncMock(),
+    )
+    monkeypatch.setitem(sys.modules, "cloakbrowser", fake_cloak)
+
+    class _BusyLock:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def acquire(self) -> None:
+            raise Timeout("profile.lock")
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(browser_auth, "FileLock", _BusyLock)
+    with pytest.raises(BrowserBusyError) as exc:
+        async with browser_auth.open_browser_context(cfg):
+            pass
+    assert "scu-litget" in str(exc.value)
+    assert "另一个 litget" not in str(exc.value)

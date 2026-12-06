@@ -14,6 +14,7 @@ from .auth import run_with_scu_auth_retry
 from .config import AppConfig
 from .identifiers import make_safe_slug
 from .institutional import (
+    EngineFailure,
     build_institutional_target_url,
     ensure_no_gate_browser,
     fetch_institutional_html,
@@ -218,6 +219,51 @@ def _infer_ext(mime_type: str | None) -> str:
     return ""
 
 
+def _is_valid_asset_response(status: int, ctype: str, body: bytes) -> bool:
+    return status == 200 and len(body) > 256 and "text/html" not in ctype
+
+
+async def _fetch_selected_in_context(
+    context: Any,
+    referer_url: str,
+    selected: list[AssetItem],
+    out_dir: Path,
+    timeout_ms: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    downloaded: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    for item in selected:
+        if not item.url:
+            failed.append({"name": item.name, "reason": "missing_url"})
+            continue
+        last_err = "download_failed"
+        try:
+            resp = await context.request.get(
+                item.url,
+                headers={"Referer": referer_url},
+                timeout=timeout_ms,
+            )
+            ctype = (resp.headers.get("content-type") or "").lower()
+            body = await resp.body()
+            if _is_valid_asset_response(resp.status, ctype, body):
+                fname = Path(urlparse(resp.url).path).name or item.name
+                ext = Path(fname).suffix or _infer_ext(ctype)
+                target = out_dir / (make_safe_slug(Path(fname).stem, 60) + ext)
+                target.write_bytes(body)
+                item.local_path = str(target.resolve())
+                item.size_bytes = len(body)
+                item.mime_type = ctype or None
+                downloaded.append(item.to_dict())
+                continue
+            last_err = f"status_{resp.status}"
+        except Exception as exc:
+            last_err = str(exc)
+        failed.append({"name": item.name, "url": item.url, "reason": last_err})
+
+    return downloaded, failed
+
+
 async def download_assets(
     assets: list[AssetItem],
     out_dir: Path,
@@ -231,57 +277,27 @@ async def download_assets(
     auto_login: bool | None = None,
     pdf_fallback_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Selectively download probed figures and supplements into `out_dir`."""
+    """Selectively download already-probed figures and supplements into `out_dir`."""
     selected = _filter_assets(assets, types=types, names=names)
     out_dir.mkdir(parents=True, exist_ok=True)
     downloaded: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
 
-    def _store(item: AssetItem, final_url: str, ctype: str, body: bytes) -> None:
-        fname = Path(urlparse(final_url).path).name or item.name
-        ext = Path(fname).suffix or _infer_ext(ctype)
-        target = out_dir / (make_safe_slug(Path(fname).stem, 60) + ext)
-        target.write_bytes(body)
-        item.local_path = str(target.resolve())
-        item.size_bytes = len(body)
-        item.mime_type = ctype or None
-        downloaded.append(item.to_dict())
-
-    def _is_asset(status: int, ctype: str, body: bytes) -> bool:
-        return status == 200 and len(body) > 256 and "text/html" not in ctype
-
     if selected:
 
         async def _download_via_browser() -> None:
+            nonlocal downloaded, failed
             from .browser_auth import open_browser_context
 
             target_url = build_institutional_target_url(meta, plan)
             timeout_ms = int(config.browser_timeout * 1000)
             async with open_browser_context(config, headed=headed) as (context, page):
-                # Visit the article page first so cookies/Referer are warm.
                 await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
                 await page.wait_for_timeout(1200)
                 await ensure_no_gate_browser(page, headed=headed, config=config)
-                for item in selected:
-                    if not item.url:
-                        failed.append({"name": item.name, "reason": "missing_url"})
-                        continue
-                    last_err = "download_failed"
-                    try:
-                        resp = await context.request.get(
-                            item.url,
-                            headers={"Referer": page.url},
-                            timeout=timeout_ms,
-                        )
-                        ctype = (resp.headers.get("content-type") or "").lower()
-                        body = await resp.body()
-                        if _is_asset(resp.status, ctype, body):
-                            _store(item, resp.url, ctype, body)
-                            continue
-                        last_err = f"status_{resp.status}"
-                    except Exception as exc:
-                        last_err = str(exc)
-                    failed.append({"name": item.name, "url": item.url, "reason": last_err})
+                downloaded, failed = await _fetch_selected_in_context(
+                    context, page.url, selected, out_dir, timeout_ms
+                )
 
         await run_with_scu_auth_retry(
             _download_via_browser,
@@ -290,7 +306,6 @@ async def download_assets(
             auto_login=auto_login,
         )
 
-    # If web assets failed or none existed, and we have a local PDF, offer PDF embedded image extraction
     pdf_images: list[dict[str, Any]] = []
     if not downloaded and pdf_fallback_path and pdf_fallback_path.is_file():
         extracted = extract_pdf_embedded_images(pdf_fallback_path, out_dir / "pdf_images")
@@ -298,6 +313,72 @@ async def download_assets(
 
     return {
         "output_dir": str(out_dir.resolve()),
+        "requested_count": len(selected),
+        "downloaded": downloaded,
+        "failed": failed,
+        "pdf_embedded_images": pdf_images,
+    }
+
+
+async def probe_and_download_assets(
+    out_dir: Path,
+    meta: PaperMetadata,
+    plan: AccessPlan,
+    config: AppConfig,
+    *,
+    types: list[str] | None = None,
+    names: list[str] | None = None,
+    headed: bool = False,
+    auto_login: bool | None = None,
+    pdf_fallback_path: Path | None = None,
+) -> dict[str, Any]:
+    """Probe DOM assets and download matching items inside a single browser session."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    probed: list[AssetItem] = []
+    selected: list[AssetItem] = []
+    downloaded: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    async def _probe_and_fetch_once() -> None:
+        nonlocal probed, selected, downloaded, failed
+        from .browser_auth import open_browser_context
+
+        target_url = build_institutional_target_url(meta, plan)
+        timeout_ms = int(config.browser_timeout * 1000)
+        async with open_browser_context(config, headed=headed) as (context, page):
+            nav_resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            status = getattr(nav_resp, "status", None) if nav_resp is not None else None
+            await page.wait_for_timeout(1500)
+            await ensure_no_gate_browser(page, headed=headed, config=config, http_status=status)
+            if status and status >= 400:
+                raise EngineFailure(
+                    f"article page returned HTTP {status} at {page.url}",
+                    url=page.url,
+                    http_status=status,
+                )
+            html_text = await page.content()
+            probed = _extract_dom_assets(page.url, html_text, f"scu_{plan.scu_channel}_html")
+            selected = _filter_assets(probed, types=types, names=names)
+            if selected:
+                downloaded, failed = await _fetch_selected_in_context(
+                    context, page.url, selected, out_dir, timeout_ms
+                )
+
+    await run_with_scu_auth_retry(
+        _probe_and_fetch_once,
+        config,
+        headed=headed,
+        auto_login=auto_login,
+    )
+
+    pdf_images: list[dict[str, Any]] = []
+    if not downloaded and pdf_fallback_path and pdf_fallback_path.is_file():
+        extracted = extract_pdf_embedded_images(pdf_fallback_path, out_dir / "pdf_images")
+        pdf_images = [e.to_dict() for e in extracted]
+
+    return {
+        "output_dir": str(out_dir.resolve()),
+        "probed_total": len(probed),
         "requested_count": len(selected),
         "downloaded": downloaded,
         "failed": failed,

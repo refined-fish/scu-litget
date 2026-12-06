@@ -182,8 +182,13 @@ def test_install_and_uninstall_global_skill(tmp_path: Path) -> None:
     assert Path(first["backup"], "stale.txt").read_text(encoding="utf-8") == "old"
 
     skill_dir = tmp_path / ".agents" / "skills" / SKILL_NAME
+    skill_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
     assert (skill_dir / "SKILL.md").is_file()
-    assert (skill_dir / "references" / "cli-and-publishers.md").is_file()
+    assert not (skill_dir / "references").exists()
+    assert "--names" in skill_text
+    assert "--carsi" in skill_text
+    assert "sequentially" in skill_text.lower()
+    assert "cloakbrowser" not in skill_text.lower()
     assert (skill_dir / ".scu-litget-install.json").is_file()
     assert not (tmp_path / ".gemini" / "config" / "skills" / SKILL_NAME).exists()
     assert not (tmp_path / ".claude" / "skills" / SKILL_NAME).exists()

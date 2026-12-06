@@ -29,14 +29,15 @@ from .environment import (
     install_hints,
 )
 from .errors import (
+    BrowserBusyError,
     BrowserUnavailableError,
     FetchFailedError,
     HumanVerificationRequiredError,
     ScuAuthRequiredError,
 )
-from .identifiers import parse_identifier
+from .identifiers import canonical_slug, parse_identifier
 from .metadata import resolve_paper
-from .models import make_error, make_ok
+from .models import PaperMetadata, ParsedIdentifier, make_error, make_ok
 from .onboarding import (
     ensure_onboarding,
     mark_completed,
@@ -116,16 +117,27 @@ async def _cmd_info(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     ), 0
 
 
+def _resolve_pdf_path(out_dir: Path, parsed: ParsedIdentifier, meta: PaperMetadata) -> Path:
+    """Prefer the canonical DOI/PII/PMCID/PMID filename, falling back to an existing raw-slug file."""
+    canon = out_dir / f"{canonical_slug(parsed, meta)}.pdf"
+    if canon.is_file():
+        return canon
+    legacy = out_dir / f"{parsed.slug}.pdf"
+    if legacy != canon and legacy.is_file():
+        return legacy
+    return canon
+
+
 async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     from .institutional import fetch_institutional_pdf
     from .pdf import validate_pdf_file
 
     config = AppConfig.load(args.output)
-    await _preflight_scu_auth(args, config)
+    parse_identifier(args.identifier)
     parsed, meta, plan = await resolve_paper(args.identifier, config)
     out_dir = Path(args.output).expanduser() if args.output else config.default_output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = out_dir / f"{parsed.slug}.pdf"
+    pdf_path = _resolve_pdf_path(out_dir, parsed, meta)
 
     if pdf_path.is_file():
         ok, pages, _ = validate_pdf_file(pdf_path)
@@ -141,6 +153,7 @@ async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 }
             ), 0
 
+    await _preflight_scu_auth(args, config)
     inst_res = await run_with_scu_auth_retry(
         lambda: fetch_institutional_pdf(meta, plan, pdf_path, config, headed=args.headed),
         config,
@@ -154,17 +167,41 @@ async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 
 async def _cmd_text(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    from .institutional import fetch_institutional_text
+    from .institutional import fetch_institutional_text, load_cached_markdown_view
 
     config = AppConfig.load(args.output)
-    await _preflight_scu_auth(args, config)
+    parse_identifier(args.identifier)
     parsed, meta, plan = await resolve_paper(args.identifier, config)
     out_dir = Path(args.output).expanduser() if args.output else config.default_output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    md_path = out_dir / f"{parsed.slug}.md"
-    pdf_path = out_dir / f"{parsed.slug}.pdf"
+    slug = canonical_slug(parsed, meta)
+    md_path = out_dir / f"{slug}.md"
+    pdf_path = _resolve_pdf_path(out_dir, parsed, meta)
     sections = _split_csv(args.sections)
 
+    cached_view = load_cached_markdown_view(
+        md_path,
+        pdf_path,
+        fallback_title=meta.title,
+        outline=args.outline,
+        sections_filter=sections,
+        max_chars=args.max_chars,
+    )
+    if cached_view is not None:
+        md_out, render_meta = cached_view
+        return make_ok(
+            {
+                "tier": "cache",
+                "source": render_meta.get("source"),
+                "markdown_path": str(md_path.resolve()),
+                "pdf_path": render_meta.get("pdf_path") or (str(pdf_path.resolve()) if pdf_path.is_file() else None),
+                "content": md_out,
+                "render": render_meta,
+                "metadata": meta.to_dict(),
+            }
+        ), 0
+
+    await _preflight_scu_auth(args, config)
     md_out, render_meta = await run_with_scu_auth_retry(
         lambda: fetch_institutional_text(
             meta,
@@ -195,24 +232,24 @@ async def _cmd_text(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 
 async def _cmd_assets(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    from .assets import download_assets, probe_assets
+    from .assets import probe_and_download_assets, probe_assets
 
     config = AppConfig.load(args.output)
     await _preflight_scu_auth(args, config)
     parsed, meta, plan = await resolve_paper(args.identifier, config)
     out_dir = Path(args.output).expanduser() if args.output else config.default_output_dir
-    assets_dir = out_dir / f"{parsed.slug}_assets"
-    pdf_path = Path(args.pdf).expanduser() if args.pdf else (out_dir / f"{parsed.slug}.pdf")
-
-    probed = await probe_assets(
-        meta,
-        plan,
-        config,
-        headed=args.headed,
-        auto_login=not args.no_auto_login,
-    )
+    slug = canonical_slug(parsed, meta)
+    assets_dir = out_dir / f"{slug}_assets"
+    pdf_path = Path(args.pdf).expanduser() if args.pdf else _resolve_pdf_path(out_dir, parsed, meta)
 
     if not args.download:
+        probed = await probe_assets(
+            meta,
+            plan,
+            config,
+            headed=args.headed,
+            auto_login=not args.no_auto_login,
+        )
         return make_ok(
             {
                 "mode": "probe",
@@ -225,8 +262,7 @@ async def _cmd_assets(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             }
         ), 0
 
-    dl_res = await download_assets(
-        probed,
+    dl_res = await probe_and_download_assets(
         assets_dir,
         meta,
         plan,
@@ -735,6 +771,14 @@ def main() -> None:
             },
         )
         code = 3
+    except BrowserBusyError as exc:
+        payload = make_error(
+            "browser_busy",
+            str(exc),
+            hint="请等待当前正在运行的 `scu-litget` 命令结束后再串行执行下一条命令，切勿并发调用 `pdf`/`text`/`assets`/`open`。",
+            details={"reason": "profile_lock_timeout"},
+        )
+        code = 4
     except BrowserUnavailableError as exc:
         payload = make_error(
             "browser_unavailable",

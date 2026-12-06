@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from scu_litget.identifiers import make_safe_slug, normalize_pii, parse_identifier
+from scu_litget.identifiers import canonical_slug, make_safe_slug, normalize_pii, parse_identifier
 from scu_litget.institutional import build_institutional_target_url
 from scu_litget.metadata import _extract_pii_from_crossref, reconstruct_openalex_abstract
 from scu_litget.models import AccessPlan, PaperMetadata
@@ -93,3 +93,15 @@ def test_nature_doi_routes_via_springer_link_on_webvpn() -> None:
     assert build_institutional_target_url(meta, plan) == (
         "https://https-link-springer-com-443.webvpn.scu.edu.cn/article/10.1038/s41584-023-01000-9"
     )
+
+
+def test_canonical_slug_unifies_pmid_pmcid_and_doi() -> None:
+    meta = PaperMetadata(
+        doi="10.1038/s41586-024-07487-w",
+        pmid="38718835",
+        pmcid="PMC11168924",
+    )
+    s_doi = canonical_slug(parse_identifier("10.1038/s41586-024-07487-w"), meta)
+    s_pmid = canonical_slug(parse_identifier("38718835"), meta)
+    s_pmc = canonical_slug(parse_identifier("PMC11168924"), meta)
+    assert s_doi == s_pmid == s_pmc == "10.1038_s41586-024-07487-w"
