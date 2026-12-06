@@ -86,7 +86,7 @@
 | `institutional.py` | 机构通道 PDF 多策略获取（含中间页跳转解析）与 HTML/PDF 章节级 Markdown 提取 |
 | `assets.py` | 出版商高清原图 URL 升级探测、补充材料识别、选择性下载与本地 PDF 内嵌图兜底 |
 | `pdf.py` | PDF 魔数与页数校验、`pymupdf4llm` 页面锚点 Markdown 提取（屏蔽标准输出杂音） |
-| `environment.py` / `setup_env.py` | 平台/GUI/Linux 依赖检测、Skill 受管安装卸载（自动清理旧 `literature-retrieval` 受管副本）、`doctor` 诊断 |
+| `environment.py` / `setup_env.py` | 平台/GUI/Linux 依赖检测、Skill 受管安装卸载（清理旧 `literature-retrieval` 受管副本）、CLI 内置升级与一步自卸载（调度 `uv` 重建/移除环境，含 Windows 活动句柄无锁转移）、`doctor` 诊断 |
 | `errors.py` / `models.py` | 结构化异常（含 URL、挑战类型、浏览器标识、HTTP 状态码）与标准 JSON 信封 |
 
 ---
@@ -100,15 +100,16 @@
 | 配置文件（含账号密码） | `%APPDATA%\scu-litget\config.json` | `~/.config/scu-litget/config.json` |
 | 会话 / 令牌 / 缓存 | `%LOCALAPPDATA%\scu-litget\` | `~/.local/share/scu-litget/` |
 | CloakBrowser 私有内核 | `%LOCALAPPDATA%\scu-litget\browser\cloakbrowser\` | `~/.local/share/scu-litget/browser/cloakbrowser/` |
+| 全局命令入口 | `~/.local/bin/scu-litget.exe` | `~/.local/bin/scu-litget` |
 | 全局 Agent Skill | `~/.agents/skills/scu-litget/` | `~/.agents/skills/scu-litget/` |
 
-> 若检测到旧版 `scu-lit` 配置或数据目录且新目录尚未创建，`config.py` 会在首次运行时自动无损迁移目录，无需重新录入账号或重下 500 MB 浏览器内核。
+> 除全局命令入口与受管 Skill 注册至用户级标准目录外，运行时依赖、浏览器内核、配置与缓存均隔离于私有目录。若检测到旧版 `scu-lit` 配置或数据目录且新目录尚未创建，`config.py` 会在首次运行时自动无损迁移目录，无需重新录入账号或重下 500 MB 浏览器内核。
 
-### 5.2 安装、更新与卸载
+### 5.2 安装、更新与卸载（单行引导 + CLI 内置自闭环）
 
-- **安装**：已有 `uv` 时直接执行 `uv tool install --python 3.12 git+https://github.com/refined-fish/scu-lit.git` 与 `scu-litget setup`；零环境机器可使用 `scripts/install.ps1` / `scripts/install.sh` 一键完成 `uv` 安装、历史 `scu-lit` 环境清理、私有 CloakBrowser `0.6.5` 内核下载、`~/.agents/skills/scu-litget/` 部署与 `scu-litget init` 引导。
-- **更新**：日常直接使用 `uv tool upgrade scu-litget`（`uv` 自动拉取最新代码并移除废弃 Python 依赖，严禁将 `cloakbrowser` 跨版本升级至 `0.7+`；下次运行 `scu-litget` 时 `ensure_managed_skill_up_to_date` 会自动对比版本号并静默同步全局 Skill）。
-- **卸载**：执行 `scu-litget uninstall` + `uv tool uninstall scu-litget`（或运行 `scripts/uninstall.ps1` / `scripts/uninstall.sh`）：默认清除本项目程序、受管 Skill、私有 CloakBrowser 内核与 profile、以及本项目产生的凭据与会话（传 `--keep-config` 可显式保留配置）；**永不删除**系统 Chrome/Edge、`uv`、Playwright 共享 `ms-playwright`、用户工作区文件及非受管自装组件。
+- **首次安装**：使用单条引导命令（`scripts/install.ps1` / `scripts/install.sh`）准备 `uv` 与 `scu-litget` 主程序（并清理历史 `scu-lit` 环境），随后立即移交 `scu-litget setup` 自动部署受管 Skill（`~/.agents/skills/scu-litget/`）、私有 CloakBrowser `0.6.5` 内核与可跳过账号配置引导；已有 `uv` 的环境也可直接执行 `uv tool install --python 3.12 git+https://github.com/refined-fish/scu-lit.git` 与 `scu-litget setup`。
+- **内置升级（`scu-litget update` / `upgrade`）**：无需外部更新脚本。CLI 内部自动调度 `uv tool install --python 3.12 --force --reinstall` 重建隔离环境并清除废弃旧依赖（Windows 下自动执行活动二进制句柄无锁转移与异常回滚；严格维持 `cloakbrowser==0.6.5` 与 `playwright==1.62.0` 锁定），随后调用新版 `scu-litget setup` 同步全局受管 Skill 并校验浏览器内核（同时保留 `ensure_managed_skill_up_to_date` 在常规启动时对比版本兜底刷新 Skill）。支持 `--local` 本地可编辑更新或 `--remote` 切回远程仓库。
+- **内置彻底卸载（`scu-litget uninstall`）**：无需外部卸载脚本。单条命令一步清除受管 Skill（含历史遗留受管副本）、私有 CloakBrowser 内核与 profile、配置凭据与会话（传 `--keep-config` 可显式保留配置），并自动调用 `uv tool uninstall` 移除自身隔离运行环境与全局命令入口；**严禁删除**系统 Chrome/Edge、`uv` 本体、Playwright 共享 `ms-playwright`、用户工作区文件及非受管自装组件。
 
 ---
 
@@ -120,6 +121,6 @@
 | `1` | `input` | 标识符无法识别、超出职责范围（如 arXiv）或命令行参数错误 |
 | `2` | `scu_auth_required` | 未初始化凭据、密码冷却中、OCR 未能识别或上游要求人工二次认证 |
 | `3` | `human_verification_required` | 目标出版商反爬挑战未自动通过（返回 `url`、`challenge_type`、`browser`、`http_status`） |
-| `4` | `browser_unavailable` / `gui_unavailable` | CloakBrowser 内核未安装或无桌面环境调用可视化命令 |
+| `4` | `browser_unavailable` / `gui_unavailable` / `uv_unavailable` | CloakBrowser 内核未安装、`uv` 缺失或无桌面环境调用可视化命令 |
 | `5` | `service` | 出版商页面无可用 PDF 或上游网络异常（含 HTTP 状态与 URL 诊断信息） |
 | `6` | `config` / `config_write_failed` | 配置文件损坏或权限无法写入 |

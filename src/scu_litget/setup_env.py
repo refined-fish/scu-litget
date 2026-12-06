@@ -1,4 +1,4 @@
-"""Global AI Agent skill installation and environment diagnostics for scu_lit."""
+"""Global AI Agent skill installation, self-lifecycle management, and diagnostics for scu_litget."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -21,12 +23,14 @@ from .environment import (
     environment_summary,
     install_hints,
 )
+from .models import make_error, make_ok
 from .onboarding import onboarding_status
 
 SKILL_NAME = "scu-litget"
 LEGACY_SKILL_NAME = "literature-retrieval"
 INSTALL_MARKER = ".scu-litget-install.json"
 LEGACY_INSTALL_MARKER = ".scu-lit-install.json"
+DEFAULT_INSTALL_SPEC = "git+https://github.com/refined-fish/scu-lit.git"
 
 
 def _package_version(name: str) -> str | None:
@@ -73,7 +77,7 @@ def _write_installation_manifest(config: AppConfig, browser_info: dict[str, Any]
 
 
 def locate_bundled_skill_dir() -> Path:
-    """Locate the bundled `literature-retrieval` skill directory from wheel or source checkout."""
+    """Locate the bundled `scu-litget` skill directory from wheel or source checkout."""
     pkg_dir = Path(__file__).resolve().parent
     candidates = [
         pkg_dir / "_skills" / SKILL_NAME,
@@ -219,7 +223,7 @@ def install_global_skill(
     *,
     custom_skill_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Install the bundled `literature-retrieval` skill into the single `.agents` target."""
+    """Install the bundled `scu-litget` skill into the single `.agents` target."""
     src_dir = locate_bundled_skill_dir()
     targets = default_global_skill_targets(
         home=home,
@@ -279,7 +283,7 @@ def uninstall_global_skill(
     *,
     custom_skill_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Remove installed `literature-retrieval` skill copies from user-level global directories."""
+    """Remove installed `scu-litget` (and legacy managed) skill copies from user-level global directories."""
     try:
         src_dir = locate_bundled_skill_dir().resolve()
     except FileNotFoundError:
@@ -351,7 +355,7 @@ def setup_cloakbrowser(config: AppConfig, mode: str = "install") -> dict[str, An
         _write_installation_manifest(config, result["info"])
         return result
     cmd = [sys.executable, "-m", "cloakbrowser", "install"]
-    print("[litget] 正在检查/下载 CloakBrowser 0.6.5 内核（首次约 500 MB）...", file=sys.stderr)
+    print("[scu-litget] 正在检查/下载 CloakBrowser 0.6.5 内核（首次约 500 MB）...", file=sys.stderr)
     try:
         proc = subprocess.run(
             cmd,
@@ -410,7 +414,7 @@ async def run_doctor(config: AppConfig, *, home: Path | None = None) -> dict[str
         "environment": env_info,
         "browser": browser_info,
         "config": config.public_dict(),
-        "companion_tools": {"uv": shutil.which("uv") is not None},
+        "companion_tools": {"uv": find_uv_binary() is not None},
         "bundled_skill_dir": bundled_skill,
         "global_skills": skill_status,
         "auto_login": config.auto_login,
@@ -419,4 +423,526 @@ async def run_doctor(config: AppConfig, *, home: Path | None = None) -> dict[str
         "onboarding": onboarding_status(config),
         "data_dir": str(config.data_dir),
         "auth": auth_info,
+    }
+
+
+def find_uv_binary() -> str | None:
+    """Locate the `uv` executable on PATH or standard user-level install directories."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    exe_name = "uv.exe" if os.name == "nt" else "uv"
+    candidates = [
+        Path.home() / ".local" / "bin" / exe_name,
+        Path.home() / ".cargo" / "bin" / exe_name,
+    ]
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "uv" / exe_name)
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def uv_tool_dirs(uv_bin: str) -> tuple[Path | None, Path | None]:
+    """Query `uv` for the active tool venv directory and tool bin directory."""
+    tool_dir: Path | None = None
+    bin_dir: Path | None = None
+    env_tool = os.environ.get("UV_TOOL_DIR", "").strip()
+    env_bin = os.environ.get("UV_TOOL_BIN_DIR", "").strip()
+    if env_tool:
+        tool_dir = Path(env_tool).expanduser()
+    if env_bin:
+        bin_dir = Path(env_bin).expanduser()
+
+    if tool_dir is None:
+        try:
+            proc = subprocess.run(
+                [uv_bin, "tool", "dir"],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                tool_dir = Path(proc.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if bin_dir is None:
+        try:
+            proc = subprocess.run(
+                [uv_bin, "tool", "dir", "--bin"],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                bin_dir = Path(proc.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return tool_dir, bin_dir
+
+
+def _read_uv_receipt(tool_dir: Path | None) -> dict[str, Any]:
+    if tool_dir is None:
+        return {}
+    receipt_path = tool_dir / "scu-litget" / "uv-receipt.toml"
+    if not receipt_path.is_file():
+        return {}
+    try:
+        data = tomllib.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    reqs = data.get("tool", {}).get("requirements", [])
+    if not isinstance(reqs, list):
+        return {}
+    for req in reqs:
+        if isinstance(req, dict) and req.get("name") == "scu-litget":
+            return req
+    return reqs[0] if reqs and isinstance(reqs[0], dict) else {}
+
+
+def resolve_update_target(
+    tool_dir: Path | None,
+    *,
+    source: str | None = None,
+    local_path: str | None = None,
+    remote: bool = False,
+) -> tuple[list[str], dict[str, Any]]:
+    """Determine `uv tool install` target arguments while preserving editable dev installs unless overridden."""
+    chosen = sum([bool(source and source.strip()), local_path is not None, bool(remote)])
+    if chosen > 1:
+        raise ValueError("`--source`、`--local` 与 `--remote` 不能同时指定。")
+
+    if source and source.strip():
+        spec = source.strip()
+        return [spec], {"source": spec, "editable": False, "origin": "explicit_source"}
+
+    if local_path is not None:
+        target_dir = Path(local_path).expanduser().resolve() if local_path.strip() else Path.cwd().resolve()
+        if not (target_dir / "pyproject.toml").is_file():
+            raise ValueError(f"`--local` 指定的目录未找到 pyproject.toml：{target_dir}")
+        return ["--editable", str(target_dir)], {
+            "source": str(target_dir),
+            "editable": True,
+            "origin": "explicit_local",
+        }
+
+    if remote:
+        return [DEFAULT_INSTALL_SPEC], {
+            "source": DEFAULT_INSTALL_SPEC,
+            "editable": False,
+            "origin": "explicit_remote",
+        }
+
+    receipt = _read_uv_receipt(tool_dir)
+    editable_raw = receipt.get("editable")
+    if isinstance(editable_raw, str) and editable_raw.strip():
+        ed_path = Path(editable_raw)
+        if (ed_path / "pyproject.toml").is_file():
+            return ["--editable", str(ed_path)], {
+                "source": str(ed_path),
+                "editable": True,
+                "origin": "receipt_editable",
+            }
+
+    git_raw = receipt.get("git")
+    if isinstance(git_raw, str) and git_raw.strip():
+        git_spec = git_raw.strip()
+        if not git_spec.startswith("git+"):
+            git_spec = f"git+{git_spec}"
+        return [git_spec], {
+            "source": git_spec,
+            "editable": False,
+            "origin": "receipt_git",
+        }
+
+    return [DEFAULT_INSTALL_SPEC], {
+        "source": DEFAULT_INSTALL_SPEC,
+        "editable": False,
+        "origin": "default_remote",
+    }
+
+
+def _evacuate_windows_tool_locks(
+    tool_dir: Path | None,
+    bin_dir: Path | None,
+) -> tuple[list[tuple[Path, Path]], list[Path]]:
+    """Move potentially open Windows `.exe`/`.pyd`/`.dll` files aside so `uv` can replace/delete synchronously."""
+    if os.name != "nt":
+        return [], []
+
+    candidates: list[Path] = []
+    if bin_dir is not None:
+        candidates.append(bin_dir / "scu-litget.exe")
+        candidates.append(bin_dir / "scu-lit.exe")
+
+    if tool_dir is not None:
+        for pkg_name in ("scu-litget", "scu-lit"):
+            env_root = tool_dir / pkg_name
+            if env_root.is_dir():
+                for pattern in ("*.exe", "*.pyd", "*.dll"):
+                    candidates.extend(env_root.rglob(pattern))
+
+    temp_root = Path(tempfile.gettempdir())
+    pid = os.getpid()
+    moved_pairs: list[tuple[Path, Path]] = []
+    stage_dirs_set: dict[str, Path] = {}
+    seen: set[Path] = set()
+
+    for idx, cand in enumerate(candidates):
+        if not cand.is_file():
+            continue
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            resolved = cand
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+
+        if cand.drive and temp_root.drive and cand.drive.lower() == temp_root.drive.lower():
+            stage_dir = temp_root / f"scu-litget-stage-{pid}"
+        else:
+            base_parent = tool_dir if (tool_dir is not None and cand.drive.lower() == tool_dir.drive.lower()) else cand.parent
+            stage_dir = base_parent / f".scu-litget-stage-{pid}"
+
+        try:
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            staged = stage_dir / f"{idx}_{cand.name}"
+            cand.rename(staged)
+            moved_pairs.append((cand, staged))
+            stage_dirs_set[str(stage_dir)] = stage_dir
+        except OSError:
+            continue
+
+    return moved_pairs, list(stage_dirs_set.values())
+
+
+def _rollback_windows_tool_locks(moved_pairs: list[tuple[Path, Path]]) -> None:
+    """Restore evacuated binaries if `uv tool install` failed before replacing them."""
+    for orig, staged in reversed(moved_pairs):
+        if staged.is_file() and not orig.exists():
+            try:
+                orig.parent.mkdir(parents=True, exist_ok=True)
+                staged.rename(orig)
+            except OSError:
+                pass
+
+
+def _cleanup_windows_stage_dirs(stage_dirs: list[Path]) -> None:
+    """Delete unlocked staged files immediately and schedule post-exit deletion for active handles."""
+    if os.name != "nt":
+        return
+    remaining: list[Path] = []
+    for stage_dir in stage_dirs:
+        if not stage_dir.exists():
+            continue
+        try:
+            for item in list(stage_dir.iterdir()):
+                try:
+                    item.unlink()
+                except OSError:
+                    pass
+            stage_dir.rmdir()
+        except OSError:
+            pass
+        if stage_dir.exists():
+            remaining.append(stage_dir)
+
+    if not remaining:
+        return
+
+    rm_cmds = " & ".join(f'rmdir /s /q "{d}" >nul 2>nul' for d in remaining)
+    cmdline = f"ping -n 3 127.0.0.1 >nul & {rm_cmds}"
+    flags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+    try:
+        subprocess.Popen(
+            ["cmd.exe", "/d", "/c", cmdline],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+    except OSError:
+        pass
+
+
+def _locate_installed_cli(bin_dir: Path | None) -> Path | None:
+    exe_name = "scu-litget.exe" if os.name == "nt" else "scu-litget"
+    candidates: list[Path] = []
+    if bin_dir is not None:
+        candidates.append(bin_dir / exe_name)
+    which_hit = shutil.which("scu-litget")
+    if which_hit:
+        candidates.append(Path(which_hit))
+    candidates.append(Path.home() / ".local" / "bin" / exe_name)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def self_update_cli(
+    *,
+    source: str | None = None,
+    local_path: str | None = None,
+    remote: bool = False,
+    browser: str = "install",
+    no_init: bool = False,
+    login: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Rebuild the isolated `uv tool` environment cleanly and synchronize Skill + CloakBrowser kernel."""
+    previous_version = __version__
+    uv_bin = find_uv_binary()
+    if not uv_bin:
+        return (
+            make_error(
+                "uv_unavailable",
+                "未检测到 `uv`，无法执行内置更新。",
+                hint="请确认 `uv` 已安装并位于 PATH（例如 `~/.local/bin`）。",
+            ),
+            4,
+        )
+
+    tool_dir, bin_dir = uv_tool_dirs(uv_bin)
+    target_args, target_meta = resolve_update_target(
+        tool_dir,
+        source=source,
+        local_path=local_path,
+        remote=remote,
+    )
+
+    moved_pairs, stage_dirs = _evacuate_windows_tool_locks(tool_dir, bin_dir)
+    try:
+        subprocess.run(
+            [uv_bin, "tool", "uninstall", "scu-lit"],
+            check=False,
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    install_cmd = [uv_bin, "tool", "install", "--python", "3.12", "--force", "--reinstall", *target_args]
+    print("[scu-litget] 正在通过 uv 重建隔离运行环境并清理废弃旧依赖...", file=sys.stderr)
+    try:
+        proc = subprocess.run(
+            install_cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=900,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _rollback_windows_tool_locks(moved_pairs)
+        _cleanup_windows_stage_dirs(stage_dirs)
+        return (
+            make_error(
+                "update_failed",
+                f"调用 uv 更新失败：{type(exc).__name__}: {exc}",
+                details=target_meta,
+            ),
+            5,
+        )
+
+    if proc.returncode != 0:
+        _rollback_windows_tool_locks(moved_pairs)
+        _cleanup_windows_stage_dirs(stage_dirs)
+        return (
+            make_error(
+                "update_failed",
+                "通过 uv 重建并更新隔离运行环境失败。",
+                details={
+                    **target_meta,
+                    "exit_code": proc.returncode,
+                    "stderr_tail": (proc.stderr or "")[-2000:],
+                    "stdout_tail": (proc.stdout or "")[-2000:],
+                },
+            ),
+            5,
+        )
+
+    try:
+        subprocess.run([uv_bin, "tool", "update-shell"], check=False, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    new_cli = _locate_installed_cli(bin_dir)
+    if new_cli is None:
+        _cleanup_windows_stage_dirs(stage_dirs)
+        return (
+            make_error(
+                "update_setup_failed",
+                "uv 环境更新成功，但未能定位新安装的 `scu-litget` 可执行文件。",
+                hint="请重新打开终端后运行 `scu-litget setup`。",
+                details=target_meta,
+            ),
+            5,
+        )
+
+    setup_cmd = [str(new_cli), "setup", "--browser", browser, "--compact"]
+    if no_init:
+        setup_cmd.append("--no-init")
+    if login:
+        setup_cmd.append("--login")
+
+    print("[scu-litget] 正在同步全局受管 Skill、校验 CloakBrowser 0.6.5 内核与配置...", file=sys.stderr)
+    try:
+        setup_proc = subprocess.run(
+            setup_cmd,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=1800,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _cleanup_windows_stage_dirs(stage_dirs)
+        return (
+            make_error(
+                "update_setup_failed",
+                f"更新后执行初始化同步失败：{type(exc).__name__}: {exc}",
+                details=target_meta,
+            ),
+            5,
+        )
+
+    _cleanup_windows_stage_dirs(stage_dirs)
+
+    setup_payload: dict[str, Any] = {}
+    raw_out = (setup_proc.stdout or "").strip()
+    if raw_out:
+        last_line = raw_out.splitlines()[-1].strip()
+        try:
+            parsed = json.loads(last_line)
+            if isinstance(parsed, dict):
+                setup_payload = parsed
+        except json.JSONDecodeError:
+            setup_payload = {"raw_stdout": raw_out[-2000:]}
+
+    setup_data = setup_payload.get("data") if isinstance(setup_payload.get("data"), dict) else {}
+    doctor_data = setup_data.get("doctor") if isinstance(setup_data.get("doctor"), dict) else {}
+    current_version = str(doctor_data.get("version") or previous_version)
+
+    if setup_proc.returncode != 0 or setup_payload.get("ok") is False:
+        return (
+            make_error(
+                "update_setup_failed",
+                "主程序已更新，但后续组件或 Skill 同步未完全成功。",
+                details={
+                    "previous_version": previous_version,
+                    "current_version": current_version,
+                    **target_meta,
+                    "setup_exit_code": setup_proc.returncode,
+                    "setup": setup_payload,
+                },
+            ),
+            setup_proc.returncode or 5,
+        )
+
+    return (
+        make_ok(
+            {
+                "previous_version": previous_version,
+                "current_version": current_version,
+                **target_meta,
+                "uv_reinstalled": True,
+                "setup": setup_data or setup_payload,
+            }
+        ),
+        0,
+    )
+
+
+def uninstall_uv_tool_env() -> dict[str, Any]:
+    """Remove the `scu-litget` (and legacy `scu-lit`) isolated `uv tool` environment without touching `uv` itself."""
+    uv_bin = find_uv_binary()
+    if not uv_bin:
+        return {"status": "uv_not_found", "removed_packages": []}
+
+    tool_dir, bin_dir = uv_tool_dirs(uv_bin)
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    had_legacy = bool(
+        (tool_dir and (tool_dir / "scu-lit").exists())
+        or (bin_dir and (bin_dir / f"scu-lit{exe_suffix}").exists())
+    )
+    had_current = bool(
+        (tool_dir and (tool_dir / "scu-litget").exists())
+        or (bin_dir and (bin_dir / f"scu-litget{exe_suffix}").exists())
+    )
+
+    _, stage_dirs = _evacuate_windows_tool_locks(tool_dir, bin_dir)
+    removed_packages: list[str] = []
+
+    try:
+        leg_proc = subprocess.run(
+            [uv_bin, "tool", "uninstall", "scu-lit"],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        if leg_proc.returncode == 0 or had_legacy:
+            if leg_proc.returncode == 0:
+                removed_packages.append("scu-lit")
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    try:
+        proc = subprocess.run(
+            [uv_bin, "tool", "uninstall", "scu-litget"],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _cleanup_windows_stage_dirs(stage_dirs)
+        return {
+            "status": "failed",
+            "removed_packages": removed_packages,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    _cleanup_windows_stage_dirs(stage_dirs)
+
+    combined_msg = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+    if proc.returncode == 0:
+        removed_packages.append("scu-litget")
+        return {"status": "uninstalled", "removed_packages": removed_packages}
+
+    if ("nothing to uninstall" in combined_msg or "not installed" in combined_msg) and not had_current:
+        return {
+            "status": "uninstalled" if removed_packages else "not_installed",
+            "removed_packages": removed_packages,
+        }
+
+    return {
+        "status": "failed",
+        "removed_packages": removed_packages,
+        "exit_code": proc.returncode,
+        "stderr_tail": (proc.stderr or "")[-1000:],
     }

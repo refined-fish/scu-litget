@@ -30,11 +30,11 @@ if ($Local) {
     $installArgs += $spec
 }
 
-Write-Host "[1/4] 正在全局安装 scu-litget（含 Playwright 1.62 / CloakBrowser 0.6.5 / OCR）..." -ForegroundColor Cyan
+Write-Host "[1/3] 正在通过 uv 安装 scu-litget 主程序..." -ForegroundColor Cyan
 uv tool install @installArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[2/4] 正在刷新用户 PATH 环境..." -ForegroundColor Cyan
+Write-Host "[2/3] 正在刷新用户 PATH 环境..." -ForegroundColor Cyan
 uv tool update-shell | Out-Null
 
 $cliBin = (Get-Command scu-litget -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
@@ -54,13 +54,9 @@ $setupArgs = @("setup", "--browser", $Browser)
 if ($SkipInit) { $setupArgs += "--no-init" }
 if ($Login) { $setupArgs += "--login" }
 
-Write-Host "[3/4] 正在安装 Skill、CloakBrowser 内核并进入初始化..." -ForegroundColor Cyan
+Write-Host "[3/3] 正在由 scu-litget 完成初始化（受管 Skill、CloakBrowser 0.6.5 内核、配置引导与自检）..." -ForegroundColor Cyan
 & $cliBin @setupArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[4/4] 正在运行环境自检..." -ForegroundColor Cyan
-& $cliBin doctor --compact
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
 Write-Host ""
-Write-Host "全部安装完成！账号密码保存在用户配置文件，初始化跳过后下次交互启动会再次提醒。" -ForegroundColor Green
+Write-Host '安装完成！后续升级直接运行 scu-litget update，彻底卸载运行 scu-litget uninstall。' -ForegroundColor Green

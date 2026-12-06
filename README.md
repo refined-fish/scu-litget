@@ -10,16 +10,9 @@
 
 ## 安装
 
-要求：Windows 10/11 x64 或 Linux x64（含无桌面 SSH 服务器）；无需 Docker，无需预装系统 Chrome/Edge。安装脚本会自动部署 Python 运行时、`uv`、Playwright `1.62`、CloakBrowser `0.6.5` 内核、本地验证码 OCR 与全局 Agent Skill。
+要求：Windows 10/11 x64 或 Linux x64（含无桌面 SSH 服务器）；无需 Docker，无需预装系统 Chrome/Edge。单条引导命令会自动准备 `uv` 与 `scu-litget` 主程序，并由主程序完成私有 CloakBrowser `0.6.5` 内核、本地验证码 OCR、全局受管 Skill 与首次配置初始化。
 
-**方式 A：已有 `uv` 环境（推荐，纯原生命令）**
-
-```powershell
-uv tool install --python 3.12 git+https://github.com/refined-fish/scu-lit.git
-scu-litget setup
-```
-
-**方式 B：全新机器一键引导脚本（自动安装 `uv` + 主程序 + 浏览器内核 + Skill）**
+**单行引导安装（推荐，开箱即用）**
 
 ```powershell
 # Windows PowerShell
@@ -29,9 +22,16 @@ irm https://raw.githubusercontent.com/refined-fish/scu-lit/main/scripts/install.
 curl -LsSf https://raw.githubusercontent.com/refined-fish/scu-lit/main/scripts/install.sh | bash
 ```
 
+**已有 `uv` 环境分步安装**
+
+```powershell
+uv tool install --python 3.12 git+https://github.com/refined-fish/scu-lit.git
+scu-litget setup
+```
+
 安装完成后会自动引导首次配置（可跳过；若跳过，下次交互启动时会继续提醒）。
 
-> **从旧版（0.2 / 0.3 / 0.4 `scu-lit`）升级**：先执行 `uv tool uninstall scu-lit`（若 0.2 曾连带安装且不再需要 `paper-search-mcp`，可一并执行 `uv tool uninstall paper-search-mcp`），再按上方命令安装 `scu-litget`；`scu-litget setup` 会自动清理旧版 `literature-retrieval` 全局 Skill 并无损迁移已有配置与缓存。
+> **从旧版（0.2 / 0.3 / 0.4 `scu-lit`）迁移**：单行引导脚本会自动移除旧 `scu-lit` 环境（若 0.2 曾连带安装且不再需要 `paper-search-mcp`，可自行运行 `uv tool uninstall paper-search-mcp`）；`scu-litget setup` 会自动清理旧版 `literature-retrieval` 受管 Skill 并无损迁移已有配置与缓存。
 
 ---
 
@@ -100,16 +100,21 @@ scu-litget doctor --compact
 
 ## 更新与卸载
 
+安装完成后，升级与卸载均通过 `scu-litget` 内置命令一步完成，无需外部脚本：
+
 ```powershell
-# 日常更新（推荐：直接由 uv 拉取最新提交并清理废弃依赖；下次运行 scu-litget 会自动同步全局 Skill）
-uv tool upgrade scu-litget
+# 升级至最新版本（重建隔离环境、清理废弃旧依赖，并自动同步全局受管 Skill 与校验浏览器内核）
+scu-litget update
 
-# 彻底卸载（先清理私有内核缓存、受管 Skill、配置凭据与会话，再移除 uv 隔离环境）
+# 本地源码仓库开发调试时，以可编辑模式更新全局环境
+scu-litget update --local .
+
+# 彻底卸载（一步清除受管 Skill、私有浏览器内核、配置凭据、会话缓存及自身 uv 隔离环境）
 scu-litget uninstall
-uv tool uninstall scu-litget
-```
 
-仓库内仍保留 `scripts/update.ps1|sh` 与 `scripts/uninstall.ps1|sh` 供一键脚本调用或本地开发（`-Local` / `--local`）使用。
+# 若卸载时希望保留已配置的账号密码与会话（例如准备稍后重装）
+scu-litget uninstall --keep-config
+```
 
 ---
 

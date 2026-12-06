@@ -48,10 +48,10 @@ else
   INSTALL_ARGS=(--python 3.12 --force "git+https://github.com/refined-fish/scu-lit.git")
 fi
 
-echo "[1/4] Installing scu-litget (Playwright 1.62 / CloakBrowser 0.6.5 / OCR)..."
+echo "[1/3] Installing scu-litget CLI via uv..."
 uv tool install "${INSTALL_ARGS[@]}"
 
-echo "[2/4] Updating shell PATH..."
+echo "[2/3] Updating shell PATH..."
 uv tool update-shell >/dev/null 2>&1 || true
 
 CLI_BIN="$(command -v scu-litget || true)"
@@ -63,15 +63,12 @@ if [ -z "$CLI_BIN" ]; then
   exit 1
 fi
 
-echo "[3/4] Installing Skill, CloakBrowser kernel & onboarding..."
+echo "[3/3] Handing off to scu-litget setup (Skill, CloakBrowser 0.6.5 kernel, onboarding & doctor)..."
 if [ -r /dev/tty ] && { : < /dev/tty; } 2>/dev/null; then
   "$CLI_BIN" "${SETUP_ARGS[@]}" < /dev/tty
 else
   "$CLI_BIN" "${SETUP_ARGS[@]}"
 fi
 
-echo "[4/4] Running doctor..."
-"$CLI_BIN" doctor --compact
-
 echo ""
-echo "Installation complete! Credentials live in the user config file; a skipped onboarding asks again next start."
+echo "Installation complete! Use 'scu-litget update' to upgrade and 'scu-litget uninstall' to cleanly remove everything."

@@ -14,10 +14,14 @@ from scu_litget.cli import build_parser
 from scu_litget.config import AppConfig
 from scu_litget.errors import ScuAuthRequiredError
 from scu_litget.setup_env import (
+    DEFAULT_INSTALL_SPEC,
     SKILL_NAME,
     install_global_skill,
     locate_bundled_skill_dir,
+    resolve_update_target,
+    self_update_cli,
     uninstall_global_skill,
+    uninstall_uv_tool_env,
 )
 
 
@@ -237,31 +241,219 @@ def test_cli_parser_supports_new_commands_and_flags() -> None:
     assert args_doc.command == "doctor"
     assert args_doc.compact is True
 
-    args_uninstall = parser.parse_args(["uninstall", "--purge", "--yes"])
+    args_uninstall = parser.parse_args(["uninstall", "--purge", "--yes", "--keep-env"])
     assert args_uninstall.command == "uninstall"
-    assert args_uninstall.purge is True and args_uninstall.yes is True
+    assert args_uninstall.purge is True and args_uninstall.yes is True and args_uninstall.keep_env is True
+
+    args_update = parser.parse_args(["update", "--local", ".", "--browser", "skip", "--no-init", "--compact"])
+    assert args_update.command == "update"
+    assert args_update.local == "."
+    assert args_update.browser == "skip"
+    assert args_update.no_init is True
+    assert args_update.compact is True
+
+    args_upgrade = parser.parse_args(["upgrade", "--remote", "--compact"])
+    assert args_upgrade.command == "upgrade"
+    assert args_upgrade.remote is True
 
 
 async def test_uninstall_removes_credentials_by_default_and_keep_config_preserves_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cfg = _make_test_config(tmp_path)
+    cfg = AppConfig(
+        config_dir=tmp_path / "roaming" / "scu-litget",
+        data_dir=tmp_path / "local" / "scu-litget",
+        default_output_dir=tmp_path / "downloads",
+    )
     assert cfg.save_credentials("2024001", "pw")
     cfg.ensure_data_dir()
     cfg.browser_cache_dir.mkdir(parents=True, exist_ok=True)
     cfg.browser_profile_dir.mkdir(parents=True, exist_ok=True)
     cfg.storage_state_path.write_text('{"cookies": []}', encoding="utf-8")
+
+    # Seed a leftover legacy `scu-lit` owned directory alongside `scu-litget`
+    legacy_data = tmp_path / "local" / "scu-lit"
+    legacy_data.mkdir(parents=True, exist_ok=True)
+    (legacy_data / "installation.json").write_text('{"app":"scu-lit"}', encoding="utf-8")
+
     monkeypatch.setattr(cli.AppConfig, "load", classmethod(lambda cls: cfg))
     monkeypatch.setattr(cli, "uninstall_global_skill", lambda **kwargs: {"removed": []})
+    monkeypatch.setattr(
+        cli,
+        "uninstall_uv_tool_env",
+        lambda: {"status": "uninstalled", "removed_packages": ["scu-litget"]},
+    )
 
-    payload, code = await cli._cmd_uninstall(SimpleNamespace(keep_config=True, purge=False, yes=True))
+    payload, code = await cli._cmd_uninstall(
+        SimpleNamespace(keep_config=True, keep_env=True, purge=False, yes=True)
+    )
     assert code == 0 and payload["ok"] is True
+    assert payload["data"]["uv_tool"]["status"] == "kept"
     assert cfg.config_path.is_file()
     assert cfg.credentials() is not None
     assert not cfg.browser_cache_dir.exists()
     assert cfg.browser_profile_dir.is_dir()
+    assert legacy_data.is_dir()
 
-    payload, code = await cli._cmd_uninstall(SimpleNamespace(keep_config=False, purge=False, yes=True))
+    payload, code = await cli._cmd_uninstall(
+        SimpleNamespace(keep_config=False, keep_env=False, purge=False, yes=True)
+    )
     assert code == 0 and payload["ok"] is True
+    assert payload["data"]["uv_tool"]["status"] == "uninstalled"
+    assert "next" not in payload["data"]
     assert not cfg.config_path.exists()
     assert not cfg.data_dir.exists()
+    assert not legacy_data.exists()
+
+
+def test_resolve_update_target_preserves_editable_and_supports_overrides(tmp_path: Path) -> None:
+    tool_dir = tmp_path / "tools"
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "pyproject.toml").write_text('[project]\nname = "scu-litget"\n', encoding="utf-8")
+
+    receipt_dir = tool_dir / "scu-litget"
+    receipt_dir.mkdir(parents=True)
+    (receipt_dir / "uv-receipt.toml").write_text(
+        f'[tool]\nrequirements = [{{ name = "scu-litget", editable = "{repo_dir.as_posix()}" }}]\n',
+        encoding="utf-8",
+    )
+
+    args_ed, meta_ed = resolve_update_target(tool_dir)
+    assert args_ed == ["--editable", str(repo_dir)]
+    assert meta_ed["editable"] is True
+
+    args_remote, meta_remote = resolve_update_target(tool_dir, remote=True)
+    assert args_remote == [DEFAULT_INSTALL_SPEC]
+    assert meta_remote["editable"] is False
+
+    args_local, meta_local = resolve_update_target(tool_dir, local_path=str(repo_dir))
+    assert args_local == ["--editable", str(repo_dir.resolve())]
+    assert meta_local["editable"] is True
+
+    with pytest.raises(ValueError):
+        resolve_update_target(tool_dir, local_path=str(tmp_path / "missing"))
+
+    with pytest.raises(ValueError):
+        resolve_update_target(tool_dir, remote=True, source="git+https://example.com/x.git")
+
+
+def test_self_update_cli_runs_uv_reinstall_and_syncs_via_new_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scu_litget import setup_env
+
+    tool_dir = tmp_path / "tools"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+    exe_name = "scu-litget.exe" if setup_env.os.name == "nt" else "scu-litget"
+    fake_cli = bin_dir / exe_name
+    fake_cli.write_bytes(b"shim")
+
+    monkeypatch.setattr(setup_env, "find_uv_binary", lambda: "uv")
+    monkeypatch.setattr(setup_env, "uv_tool_dirs", lambda _uv: (tool_dir, bin_dir))
+    monkeypatch.setattr(setup_env, "_evacuate_windows_tool_locks", lambda _t, _b: ([], []))
+    monkeypatch.setattr(setup_env, "_cleanup_windows_stage_dirs", lambda _s: None)
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs):
+        calls.append(list(cmd))
+        if len(cmd) >= 2 and cmd[1] == "setup":
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"ok":true,"data":{"doctor":{"version":"0.6.0"},"skill_install":{"skill":"scu-litget"}}}',
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(setup_env.subprocess, "run", _fake_run)
+
+    payload, code = self_update_cli(browser="skip", no_init=True)
+    assert code == 0 and payload["ok"] is True
+    assert payload["data"]["current_version"] == "0.6.0"
+    assert payload["data"]["uv_reinstalled"] is True
+    assert ["uv", "tool", "install", "--python", "3.12", "--force", "--reinstall", DEFAULT_INSTALL_SPEC] in calls
+    assert [str(fake_cli), "setup", "--browser", "skip", "--compact", "--no-init"] in calls
+
+
+def test_self_update_cli_rolls_back_windows_locks_on_uv_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scu_litget import setup_env
+
+    orig = tmp_path / "bin" / "scu-litget.exe"
+    staged = tmp_path / "stage" / "0_scu-litget.exe"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"original-exe")
+
+    monkeypatch.setattr(setup_env, "find_uv_binary", lambda: "uv")
+    monkeypatch.setattr(setup_env, "uv_tool_dirs", lambda _uv: (tmp_path / "tools", tmp_path / "bin"))
+    monkeypatch.setattr(setup_env, "_evacuate_windows_tool_locks", lambda _t, _b: ([(orig, staged)], []))
+    monkeypatch.setattr(setup_env, "_cleanup_windows_stage_dirs", lambda _s: None)
+
+    def _fail_install(cmd: list[str], **kwargs):
+        if cmd[:3] == ["uv", "tool", "install"]:
+            return SimpleNamespace(returncode=2, stdout="", stderr="network timeout")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(setup_env.subprocess, "run", _fail_install)
+
+    payload, code = self_update_cli()
+    assert code == 5 and payload["ok"] is False
+    assert payload["error"]["kind"] == "update_failed"
+    assert orig.is_file() and orig.read_bytes() == b"original-exe"
+
+
+def test_uninstall_uv_tool_env_handles_installed_and_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scu_litget import setup_env
+
+    monkeypatch.setattr(setup_env, "find_uv_binary", lambda: "uv")
+    monkeypatch.setattr(setup_env, "uv_tool_dirs", lambda _uv: (tmp_path / "tools", tmp_path / "bin"))
+    monkeypatch.setattr(setup_env, "_evacuate_windows_tool_locks", lambda _t, _b: ([], []))
+    monkeypatch.setattr(setup_env, "_cleanup_windows_stage_dirs", lambda _s: None)
+
+    monkeypatch.setattr(
+        setup_env.subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(
+            returncode=0 if cmd[-1] == "scu-litget" else 1,
+            stdout="",
+            stderr="Uninstalled 1 executable" if cmd[-1] == "scu-litget" else "Nothing to uninstall",
+        ),
+    )
+    res = uninstall_uv_tool_env()
+    assert res == {"status": "uninstalled", "removed_packages": ["scu-litget"]}
+
+    monkeypatch.setattr(
+        setup_env.subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(returncode=2, stdout="", stderr="error: `scu-litget` is not installed"),
+    )
+    res_missing = uninstall_uv_tool_env()
+    assert res_missing == {"status": "not_installed", "removed_packages": []}
+
+
+def test_only_bootstrap_install_scripts_remain() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    scripts_dir = repo_root / "scripts"
+    assert (scripts_dir / "install.ps1").is_file()
+    assert (scripts_dir / "install.sh").is_file()
+    for removed_name in ("update.ps1", "update.sh", "uninstall.ps1", "uninstall.sh"):
+        assert not (scripts_dir / removed_name).exists()
+
+
+def test_cli_startup_does_not_eagerly_import_pymupdf() -> None:
+    """Prevent Windows zipapp entrypoint handle lock caused by eager pymupdf_layout import."""
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, scu_litget.cli; assert 'pymupdf' not in sys.modules"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr

@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .assets import download_assets, probe_assets
 from .auth import (
     auth_hint,
     auth_login,
@@ -36,11 +35,6 @@ from .errors import (
     ScuAuthRequiredError,
 )
 from .identifiers import parse_identifier
-from .institutional import (
-    build_institutional_target_url,
-    fetch_institutional_pdf,
-    fetch_institutional_text,
-)
 from .metadata import resolve_paper
 from .models import make_error, make_ok
 from .onboarding import (
@@ -51,13 +45,14 @@ from .onboarding import (
     reset_onboarding,
     run_onboarding,
 )
-from .pdf import validate_pdf_file
 from .setup_env import (
     ensure_managed_skill_up_to_date,
     install_global_skill,
     run_doctor,
+    self_update_cli,
     setup_cloakbrowser,
     uninstall_global_skill,
+    uninstall_uv_tool_env,
 )
 from .webvpn import to_webvpn_url
 
@@ -122,6 +117,9 @@ async def _cmd_info(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 
 async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from .institutional import fetch_institutional_pdf
+    from .pdf import validate_pdf_file
+
     config = AppConfig.load(args.output)
     await _preflight_scu_auth(args, config)
     parsed, meta, plan = await resolve_paper(args.identifier, config)
@@ -156,6 +154,8 @@ async def _cmd_pdf(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 
 async def _cmd_text(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from .institutional import fetch_institutional_text
+
     config = AppConfig.load(args.output)
     await _preflight_scu_auth(args, config)
     parsed, meta, plan = await resolve_paper(args.identifier, config)
@@ -195,6 +195,8 @@ async def _cmd_text(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 
 async def _cmd_assets(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from .assets import download_assets, probe_assets
+
     config = AppConfig.load(args.output)
     await _preflight_scu_auth(args, config)
     parsed, meta, plan = await resolve_paper(args.identifier, config)
@@ -361,21 +363,42 @@ def _remove_tree(path: Path, removed: list[str]) -> None:
         removed.append(str(path))
 
 
+def _is_legacy_owned_dir(path: Path) -> bool:
+    if not path.is_dir() or path.name != "scu-lit":
+        return False
+    return any(
+        (path / name).is_file()
+        for name in ("config.json", "storage_state.json", "installation.json", "onboarding.json")
+    )
+
+
+async def _cmd_update(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    """Rebuild the isolated `uv tool` environment and refresh Skill + CloakBrowser kernel."""
+    return self_update_cli(
+        source=getattr(args, "source", None),
+        local_path=getattr(args, "local", None),
+        remote=bool(getattr(args, "remote", False)),
+        browser=getattr(args, "browser", "install"),
+        no_init=bool(getattr(args, "no_init", False)),
+        login=bool(getattr(args, "login", False)),
+    )
+
+
 async def _cmd_uninstall(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    """Remove this tool's managed Skill, private CloakBrowser cache, session data, and credentials."""
+    """Remove this tool's managed Skill, private CloakBrowser cache, config/session data, and `uv tool` env."""
     config = AppConfig.load()
     skill_res = uninstall_global_skill()
     removed: list[str] = []
     _remove_tree(config.browser_cache_dir, removed)
-    try:
-        config.installation_path.unlink(missing_ok=True)
-        removed.append(str(config.installation_path))
-    except OSError:
-        pass
+    if config.installation_path.is_file():
+        try:
+            config.installation_path.unlink(missing_ok=True)
+            removed.append(str(config.installation_path))
+        except OSError:
+            pass
 
     keep_config = bool(getattr(args, "keep_config", False)) and not bool(getattr(args, "purge", False))
     if not keep_config:
-        config.delete_credentials()
         _remove_tree(config.browser_profile_dir, removed)
         for path in (
             config.storage_state_path,
@@ -387,20 +410,50 @@ async def _cmd_uninstall(args: argparse.Namespace) -> tuple[dict[str, Any], int]
             config.onboarding_path,
             config.config_path,
         ):
-            try:
-                path.unlink(missing_ok=True)
-                removed.append(str(path))
-            except OSError:
-                pass
+            if path.is_file():
+                try:
+                    path.unlink(missing_ok=True)
+                    removed.append(str(path))
+                except OSError:
+                    pass
         _remove_tree(config.data_dir, removed)
         _remove_tree(config.config_dir, removed)
+        if config.data_dir.name == "scu-litget":
+            legacy_data = config.data_dir.parent / "scu-lit"
+            if _is_legacy_owned_dir(legacy_data):
+                _remove_tree(legacy_data, removed)
+        if config.config_dir.name == "scu-litget":
+            legacy_cfg = config.config_dir.parent / "scu-lit"
+            if _is_legacy_owned_dir(legacy_cfg):
+                _remove_tree(legacy_cfg, removed)
+
+    keep_env = bool(getattr(args, "keep_env", False))
+    uv_res: dict[str, Any] = (
+        {"status": "kept", "removed_packages": []}
+        if keep_env
+        else uninstall_uv_tool_env()
+    )
+    if uv_res.get("status") == "failed":
+        return (
+            make_error(
+                "uninstall_failed",
+                "已清理本地受管 Skill、私有浏览器内核及配置缓存，但移除 uv tool 环境失败。",
+                details={
+                    "skill": skill_res,
+                    "removed": removed,
+                    "purged": not keep_config,
+                    "uv_tool": uv_res,
+                },
+            ),
+            5,
+        )
 
     return make_ok(
         {
             "skill": skill_res,
             "removed": removed,
             "purged": not keep_config,
-            "next": "运行 scripts/uninstall.ps1 或 scripts/uninstall.sh 移除 uv tool 环境。",
+            "uv_tool": uv_res,
         }
     ), 0
 
@@ -426,6 +479,8 @@ async def _cmd_open(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         target = to_webvpn_url(raw_target)
         channel_used = "webvpn"
     else:
+        from .institutional import build_institutional_target_url
+
         target = build_institutional_target_url(meta, plan)
         channel_used = plan.scu_channel
 
@@ -555,11 +610,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="Check CloakBrowser kernel, config, Skill and SCU auth")
     p_doctor.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
 
+    # update
+    p_update = sub.add_parser(
+        "update",
+        aliases=["upgrade"],
+        help="Cleanly rebuild the isolated uv tool environment and sync Skill & CloakBrowser kernel",
+    )
+    src_grp = p_update.add_mutually_exclusive_group()
+    src_grp.add_argument("--source", help="Custom package/git spec passed to `uv tool install`")
+    src_grp.add_argument(
+        "--local",
+        nargs="?",
+        const="",
+        default=None,
+        help="Install/update in editable mode from a local repo directory (defaults to CWD)",
+    )
+    src_grp.add_argument(
+        "--remote",
+        action="store_true",
+        help="Force updating from remote GitHub repository even if currently installed as editable",
+    )
+    p_update.add_argument(
+        "--browser",
+        choices=("install", "skip"),
+        default="install",
+        help="Verify/install the private CloakBrowser 0.6.5 kernel after updating (default: install)",
+    )
+    p_update.add_argument("--no-init", action="store_true", help="Skip onboarding prompt if credentials are not yet set")
+    p_update.add_argument("--login", action="store_true", help="Also verify/refresh SCU login after updating")
+    p_update.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
+
     # uninstall
     p_uninstall = sub.add_parser(
-        "uninstall", help="Remove this tool's Skill, private CloakBrowser cache, session and credentials"
+        "uninstall",
+        help="Remove this tool's Skill, private CloakBrowser kernel, config/session data, and uv tool environment",
     )
     p_uninstall.add_argument("--keep-config", action="store_true", help="Keep config, credentials and session files")
+    p_uninstall.add_argument("--keep-env", action="store_true", help="Only remove caches/Skill/config without removing the uv tool environment")
     p_uninstall.add_argument("--purge", action="store_true", help="Compatibility flag (credentials/session are removed by default)")
     p_uninstall.add_argument("--yes", action="store_true", help="Compatibility non-interactive flag")
     p_uninstall.add_argument("--compact", action="store_true", help="Print single-line compact JSON")
@@ -595,11 +682,14 @@ def main() -> None:
         "install-skill": _cmd_install_skill,
         "uninstall-skill": _cmd_uninstall_skill,
         "doctor": _cmd_doctor,
+        "update": _cmd_update,
+        "upgrade": _cmd_update,
         "uninstall": _cmd_uninstall,
     }
 
     async def _dispatch() -> tuple[dict[str, Any], int]:
-        ensure_managed_skill_up_to_date()
+        if args.command not in ("uninstall", "uninstall-skill", "install-skill", "setup", "update", "upgrade"):
+            ensure_managed_skill_up_to_date()
         if args.command in ("text", "pdf", "assets", "open"):
             try:
                 await ensure_onboarding(AppConfig.load())

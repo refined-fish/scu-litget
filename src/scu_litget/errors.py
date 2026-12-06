@@ -1,4 +1,4 @@
-"""Shared exception types for scu_lit (kept dependency-free so every layer can import them)."""
+"""Shared exception types for scu_litget (kept dependency-free so every layer can import them)."""
 
 from __future__ import annotations
 
