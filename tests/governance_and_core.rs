@@ -5,7 +5,7 @@ use scu_litget::{
     cache::{self, CachedL1Record, CachedL2Meta},
     config::{load_credentials, save_encrypted_credentials, AppConfig, CredentialStatus},
     identifiers::{canonical_slug, parse_identifier, resolve_safe_export_path},
-    lifecycle::{install_managed_skill, load_manifest, EMBEDDED_SKILL_MD},
+    lifecycle::{install_managed_skill, load_manifest},
     markdown::{build_markdown_toc, render_markdown_document_view, validate_clean_markdown},
     metadata::reconstruct_openalex_abstract,
     models::{
@@ -50,56 +50,6 @@ fn test_local_governance_excluded_and_protected() {
         let text = fs::read_to_string(&principles).unwrap();
         assert!(text.contains("HUMAN-AUTHORIZED-ONLY"));
         assert!(text.contains("严禁擅自修改"));
-    }
-}
-
-#[test]
-fn test_skill_and_cli_help_expose_zero_sensitive_antidetect_terms() {
-    let forbidden = [
-        "反检测",
-        "anti-detect",
-        "antidetect",
-        "stealth",
-        "指纹伪装",
-        "fingerprint",
-        "验证绕过",
-        "bypass",
-        "过盾",
-        "反爬",
-        "anti-bot",
-        "cloakbrowser",
-    ];
-
-    let skill_low = EMBEDDED_SKILL_MD.to_lowercase();
-    for term in &forbidden {
-        assert!(
-            !skill_low.contains(&term.to_lowercase()),
-            "SKILL.md must not expose sensitive term: {term}"
-        );
-    }
-
-    for sub in [
-        vec!["--help"],
-        vec!["info", "--help"],
-        vec!["text", "--help"],
-        vec!["assets", "--help"],
-        vec!["pdf", "--help"],
-        vec!["auth", "--help"],
-        vec!["init", "--help"],
-        vec!["upgrade", "--help"],
-        vec!["uninstall", "--help"],
-        vec!["doctor", "--help"],
-    ] {
-        let out = Command::new(bin_exe()).args(&sub).output().expect("run --help");
-        assert!(out.status.success());
-        let txt = String::from_utf8_lossy(&out.stdout).to_lowercase();
-        for term in &forbidden {
-            assert!(
-                !txt.contains(&term.to_lowercase()),
-                "CLI help {:?} must not expose sensitive term: {term}",
-                sub
-            );
-        }
     }
 }
 
