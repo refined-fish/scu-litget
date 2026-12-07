@@ -51,6 +51,17 @@ fn test_local_governance_excluded_and_protected() {
         assert!(text.contains("HUMAN-AUTHORIZED-ONLY"));
         assert!(text.contains("严禁擅自修改"));
     }
+
+    // Regression guard: install scripts must NEVER start with UTF-8 BOM (0xEF,0xBB,0xBF),
+    // which breaks `irm .../install.ps1 | iex` (`\uFEFFfunction` command-not-found) and `curl | bash`.
+    let ps1_bytes = fs::read(root.join("scripts").join("install.ps1")).expect("install.ps1 exists");
+    assert!(
+        !ps1_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "scripts/install.ps1 must be UTF-8 without BOM so `irm ... | iex` parses `function` cleanly"
+    );
+    let sh_bytes = fs::read(root.join("scripts").join("install.sh")).expect("install.sh exists");
+    assert!(!sh_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+    assert!(!sh_bytes.windows(2).any(|w| w == b"\r\n"));
 }
 
 // --------------------------------------------------------------------------- 2. Unified Root, Credential Encryption & Redaction

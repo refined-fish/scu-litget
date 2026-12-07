@@ -1,4 +1,4 @@
-﻿function Install-ScuLitget {
+function Install-ScuLitget {
     [CmdletBinding()]
     param(
         [switch]$SkipInit,
