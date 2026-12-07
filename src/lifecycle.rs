@@ -158,6 +158,14 @@ pub fn cleanup_stale_old_binary(paths: &RootPaths) {
     if old_exe.is_file() {
         let _ = fs::remove_file(old_exe);
     }
+    if !paths.is_custom_override {
+        if let Some(home) = user_home_dir() {
+            let old_shim = home.join(".local").join("bin").join("scu-litget.old.exe");
+            if old_shim.is_file() {
+                let _ = fs::remove_file(old_shim);
+            }
+        }
+    }
 }
 
 pub fn default_skill_target_dir(paths: &RootPaths, custom_dir: Option<&str>) -> Result<PathBuf, AppError> {
@@ -305,13 +313,18 @@ pub fn install_binary_and_path(
             let shim_path = local_bin.join(shim_name);
             if fs::canonicalize(&shim_path).ok() != fs::canonicalize(&dst_exe).ok() {
                 // Remove old uv-tool wrapper or stale symlink if present
-                let _ = fs::remove_file(&shim_path);
                 #[cfg(unix)]
                 {
+                    let _ = fs::remove_file(&shim_path);
                     let _ = std::os::unix::fs::symlink(&dst_exe, &shim_path);
                 }
                 #[cfg(windows)]
                 {
+                    if shim_path.is_file() && fs::remove_file(&shim_path).is_err() {
+                        let old_shim = local_bin.join("scu-litget.old.exe");
+                        let _ = fs::remove_file(&old_shim);
+                        let _ = fs::rename(&shim_path, &old_shim);
+                    }
                     let _ = fs::copy(&dst_exe, &shim_path);
                 }
             }

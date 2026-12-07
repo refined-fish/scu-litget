@@ -167,6 +167,22 @@ async fn run_browser_action_with_auth_retry(
     }
 }
 
+pub fn resolve_effective_tier<'a>(
+    from_cache: bool,
+    source: &str,
+    planned_channel: &'a str,
+) -> &'a str {
+    if from_cache {
+        "cache"
+    } else if source.starts_with("scu_carsi") {
+        "carsi"
+    } else if source.starts_with("scu_webvpn") {
+        "webvpn"
+    } else {
+        planned_channel
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_text_l2(
     identifier: &str,
@@ -249,10 +265,15 @@ pub async fn execute_text_l2(
     };
 
     let next_cmds = text_next_commands(ident_for_next, &render_meta);
+    let effective_tier = resolve_effective_tier(
+        from_cache,
+        &l2_meta.source,
+        &l1.access_plan.scu_channel,
+    );
     Ok(make_ok(
         json!({
             "canonical_slug": slug,
-            "tier": if from_cache { "cache" } else { &l1.access_plan.scu_channel },
+            "tier": effective_tier,
             "source": l2_meta.source,
             "exported_markdown_path": exported_path,
             "content": rendered_md,

@@ -12,7 +12,7 @@ use scu_litget::{
         mask_phone, mask_username, redact_json_value, AccessPlan, AssetItem, PaperMetadata,
     },
     paths::RootPaths,
-    pipeline::filter_assets,
+    pipeline::{filter_assets, resolve_effective_tier},
     sm2::{encrypt_sm2_c1c2c3, sm3_hash},
     webvpn::{
         build_carsi_wayfless_url, from_webvpn_url, to_webvpn_url, SCU_CARSI_ENTITY_ID,
@@ -416,6 +416,12 @@ fn test_l2_markdown_toc_slicing_and_l3_boundary_safe_filtering() {
     let matched = filter_assets(&items, &[], &[], &["Figure 1".to_string()]).unwrap();
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0].id, "fig-1");
+
+    // Verify L2 `tier` reflects actual channel after automatic WebVPN -> CARSI fallback
+    assert_eq!(resolve_effective_tier(false, "scu_carsi_html", "webvpn"), "carsi");
+    assert_eq!(resolve_effective_tier(false, "scu_carsi_request+pdf_markdown", "webvpn"), "carsi");
+    assert_eq!(resolve_effective_tier(false, "scu_webvpn_html", "webvpn"), "webvpn");
+    assert_eq!(resolve_effective_tier(true, "scu_carsi_html", "webvpn"), "cache");
 }
 
 // --------------------------------------------------------------------------- 5. End-to-End Subprocess Lifecycle Tests

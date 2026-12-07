@@ -1364,6 +1364,14 @@ async def handle_fetch_text(req: dict[str, Any]) -> dict[str, Any]:
                 )
                 html_text = await _safe_page_content(page)
                 sections = _extract_article_html_sections_safe(html_text)
+                if not sections:
+                    with contextlib.suppress(Exception):
+                        await page.evaluate(
+                            "window.scrollTo(0, Math.min((document.body && document.body.scrollHeight) || 2400, 2400))"
+                        )
+                    await page.wait_for_timeout(2500)
+                    html_text = await _safe_page_content(page)
+                    sections = _extract_article_html_sections_safe(html_text)
                 if used_prebound and not sections:
                     _set_carsi_bound(carsi_bound_path, urlparse(target_url).hostname or "", False)
                     _, status, _ = await navigate_target(
@@ -1759,9 +1767,7 @@ async def handle_download_assets(req: dict[str, Any]) -> dict[str, Any]:
                 "failed": failed,
             }
 
-    if pdf_only:
-        return await _run_with_channel_fallback(req, _attempt)
-    return await run_with_headed_fallback(req, _attempt)
+    return await _run_with_channel_fallback(req, _attempt)
 
 
 async def handle_open_browser(req: dict[str, Any]) -> dict[str, Any]:
