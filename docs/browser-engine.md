@@ -22,6 +22,7 @@
      - **能否拉起窗口由实际启动结果决定**：不预先依赖 `has_gui` / `is_tty` 判定；主控把 headed 兜底交给 worker 实际尝试启动可视窗口，成功则拉起窗口等待人工完成验证（最长 `120s`）并同步写回 Cookie；
      - **headed 启动失败（无图形环境 / 服务会话 / 无窗口站权限）**：立即快速失败，返回退出码 `3`（`human_verification_required`），错误 `reason` 标记为 `gui_unavailable`；
   3. 硬性访问限制（`access_blocked`）或 Cloudflare 源站不可达（`cf_origin_unreachable`）：属于不可点击的上游限制，立即以退出码 `5`（`service`）返回结构化诊断，不再弹窗空等。
+- **CARSI 通道回退**：当 L1 路由选择 WebVPN，而 WebVPN 返回硬性限制、源站不可达、未消解挑战，或 HTTP 401/403/418/429、导航超时、正文/PDF 提取失败时，worker 会在已生成 `carsi_sso_url` 与直连出版商 URL 的前提下，自动用同一文献重试一次 CARSI。回退成功后写回 CARSI Cookie；L1 路由卡仍保留 WebVPN 选择，后续调用会先试 WebVPN，再复用已绑定的 CARSI 会话。
 
 ## 3. 结构化失败诊断与反污染校验
 

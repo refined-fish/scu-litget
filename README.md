@@ -125,6 +125,7 @@ bash ./scripts/install.sh --local [--skip-init] [--browser=install|skip|none]
   - `-V, --version`：打印程序版本号。
   - `-h, --help`：查看命令或子命令帮助。
 - **并发提示**：涉及持久化浏览器或认证会话的操作（`text` 未命中缓存时、`assets`、`pdf`、`open`）共享同一会话互斥锁，请串行执行。
+- **通道自动回退**：当 L1 路由选择 WebVPN，但 WebVPN 返回硬性限制、源站不可达、未消解挑战或导航/正文提取失败时，程序会在已生成 CARSI WAYFless URL 的前提下自动用同一文献重试一次 CARSI，无需手动加 `--carsi`；成功后持久化 CARSI 会话。
 
 ---
 

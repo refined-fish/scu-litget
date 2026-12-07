@@ -100,7 +100,8 @@
   - 检出交互验证门禁（`interactive_verification_gate`）、静态访问限制（`waf_access_restricted`）或等待超时未消解时：
     - **能否拉起窗口由实际 headed 启动结果决定**：不预先依赖 `has_gui` / `is_tty`；worker 实际尝试拉起可视化浏览器窗口（`--headed`），成功则等待人工完成验证并持久化会话；
     - **headed 启动失败（无图形环境 / 服务会话 / 无窗口站权限）**：立即快速失败，返回退出码 `3`（`human_verification_required`，`reason=gui_unavailable`）；
-  - 检出硬性访问限制（`access_blocked`）或 Cloudflare 源站不可达（`cf_origin_unreachable`）时：属于不可点击的上游限制，立即以退出码 `5`（`service`）返回结构化诊断，不弹窗空等。
+  - 检出硬性访问限制（`access_blocked`）或 Cloudflare 源站不可达（`cf_origin_unreachable`）时：属于不可点击的上游限制，立即以退出码 `5`（`service`）返回结构化诊断，不弹窗空等；
+  - **CARSI 通道回退**：WebVPN 出现硬性限制、源站不可达、未消解挑战、HTTP 401/403/418/429、导航超时或正文/PDF 提取失败时，若 L1 已生成 `carsi_sso_url` 与可构造的直连出版商 URL，worker 自动用同一文献重试一次 CARSI；成功后持久化 CARSI 会话，L1 路由卡仍保留 WebVPN 选择。
 - **禁止静默失败**：任何抓取失败必须返回包含 `url`、`stage`、`challenge_type`、`http_status` 与中性 `browser` 标识（`chromium-146 (engine/0.6.5)`）的结构化诊断 JSON；落盘前强制校验内容完整性，拒绝缓存空文本、门禁错误页或损坏 PDF。
 
 ### 4.4 文献三层渐进披露管线

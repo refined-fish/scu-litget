@@ -598,6 +598,10 @@ pub async fn invoke_worker(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let response_channel = resp
+        .get("scu_channel")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
     let diag = FetchDiag {
         url: resp
             .get("url")
@@ -618,10 +622,12 @@ pub async fn invoke_worker(
             .get("http_status")
             .and_then(Value::as_u64)
             .map(|n| n as u16),
-        scu_channel: payload
-            .get("scu_channel")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
+        scu_channel: response_channel.or_else(|| {
+            payload
+                .get("scu_channel")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        }),
         browser: resp
             .get("browser")
             .and_then(Value::as_str)

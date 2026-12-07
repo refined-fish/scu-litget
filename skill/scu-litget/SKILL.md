@@ -163,3 +163,4 @@ All commands write pure UTF-8 JSON to `stdout` (logs/prompts go only to `stderr`
 2. **Start shallow**: Run `info` (L1) first if title/abstract or OA routing check suffices; run `text` (L2 outline) before slicing `--lines` or `--sections`; use `--full` only when the entire article text is required.
 3. **Never run browser commands in parallel**: `text` (on cache miss), `assets`, `pdf`, and `open` acquire a single session mutex. Always wait for one command to exit before invoking the next.
 4. **Fallback on section name mismatch**: If `text --sections` returns `section_count == 0`, read `data.render.available_sections` and slice using `--lines`.
+5. **Transparent channel fallback**: When WebVPN is blocked, `text`, `assets`, and `pdf` may retry CARSI automatically; do not ask the user to re-run with `--carsi` unless the error indicates CARSI binding or `gui_unavailable` is required.

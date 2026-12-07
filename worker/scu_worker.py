@@ -152,6 +152,7 @@ class WorkerError(Exception):
         url: str = "",
         challenge_type: str | None = None,
         http_status: int | None = None,
+        scu_channel: str | None = None,
     ) -> None:
         super().__init__(message)
         self.error_kind = error_kind
@@ -161,9 +162,10 @@ class WorkerError(Exception):
         self.url = url
         self.challenge_type = challenge_type
         self.http_status = http_status
+        self.scu_channel = scu_channel
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "ok": False,
             "error_kind": self.error_kind,
             "message": self.message,
@@ -174,6 +176,9 @@ class WorkerError(Exception):
             "http_status": self.http_status,
             "browser": ENGINE_BROWSER_ID,
         }
+        if self.scu_channel:
+            data["scu_channel"] = self.scu_channel
+        return data
 
 
 # --------------------------------------------------------------------------- 1. Captcha OCR
@@ -725,6 +730,17 @@ async def wait_or_raise_gate(
     )
 
 
+async def _safe_page_content(page: Any, attempts: int = 5) -> str:
+    """Read page HTML without failing during a post-SSO navigation handoff."""
+    for _ in range(attempts):
+        try:
+            return await page.content()
+        except Exception:
+            with contextlib.suppress(Exception):
+                await page.wait_for_timeout(800)
+    return ""
+
+
 async def _safe_goto(page: Any, url: str, timeout_ms: int) -> int | None:
     try:
         resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
@@ -875,6 +891,7 @@ async def run_with_headed_fallback(req: dict[str, Any], coro_fn):
                         url=err.url,
                         challenge_type=err.challenge_type,
                         http_status=err.http_status,
+                        scu_channel=err.scu_channel,
                     ) from None
                 raise
         raise
@@ -1021,7 +1038,7 @@ async def _fetch_pdf_in_session(
         if ok:
             return _save_pdf(b, u, "intercept", pg)
 
-    pdf_urls = _candidate_pdf_urls(page.url, await page.content(), doi, pii)
+    pdf_urls = _candidate_pdf_urls(page.url, await _safe_page_content(page), doi, pii)
     for pdf_url in pdf_urls:
         with contextlib.suppress(Exception):
             r = await context.request.get(
@@ -1147,7 +1164,13 @@ def _extract_html_sections(html_text: str) -> list[tuple[int, str, str]]:
         return False
 
     def _is_para_div(tag: Any) -> bool:
-        return getattr(tag, "name", None) == "div" and str(tag.get("role") or "").lower() == "paragraph"
+        if getattr(tag, "name", None) != "div":
+            return False
+        if str(tag.get("role") or "").lower() == "paragraph":
+            return True
+        # ScienceDirect renders body paragraphs as <div id="p0030"> inside
+        # <section> elements rather than <p> or role=paragraph.
+        return bool(re.fullmatch(r"p\d+", str(tag.get("id") or "")))
 
     raw_blocks: list[tuple[int, str, list[str]]] = []
     for el in container.find_all(
@@ -1236,15 +1259,93 @@ def _pdf_to_markdown(pdf_path: Path) -> tuple[str, int]:
 
 # --------------------------------------------------------------------------- 5. Actions: fetch_text / probe_assets / download_assets / open_browser
 
+_CARSI_FALLBACK_REASONS = frozenset(
+    {
+        "access_blocked",
+        "cf_origin_unreachable",
+        "waf_access_restricted",
+        "js_interstitial_challenge",
+        "interactive_verification_gate",
+    }
+)
+
+
+def _carsi_fallback_req(req: dict[str, Any]) -> dict[str, Any] | None:
+    """Build a direct-publisher CARSI request from a WebVPN request, if possible."""
+    if str(req.get("scu_channel") or "") != "webvpn":
+        return None
+    wayfless = str(req.get("carsi_wayfless_url") or "")
+    direct_target = str(req.get("carsi_target_url") or "")
+    if not wayfless or not direct_target:
+        return None
+    fallback = dict(req)
+    fallback["scu_channel"] = "carsi"
+    fallback["target_url"] = direct_target
+    return fallback
+
+
+def _mark_error_channel(err: WorkerError, channel: str) -> None:
+    if not err.scu_channel:
+        err.scu_channel = channel
+
+
+def _should_try_carsi_fallback(err: WorkerError) -> bool:
+    if err.challenge_type in _CARSI_FALLBACK_REASONS:
+        return True
+    if err.error_kind != "service":
+        return False
+    # Some WebVPN routes surface a bare anti-bot/access status (e.g. IEEE
+    # returns 418) without a recognized challenge marker.
+    if err.http_status in (401, 403, 418, 429):
+        return True
+    # Navigation timeouts or pages that loaded but yielded no article/PDF are
+    # also worth one alternate-channel attempt.
+    return err.stage in ("browser_exec", "text_extract", "probe_assets")
+
+
+async def _run_with_channel_fallback(req: dict[str, Any], attempt):
+    """Run via the planned channel; retry once via CARSI on a hard WebVPN block.
+
+    `attempt(headed, active_req)` is the action body. CARSI fallback is only
+    possible when the caller supplied both `carsi_wayfless_url` and
+    `carsi_target_url`; otherwise the original error is propagated unchanged.
+    """
+
+    async def _attempt_with_channel(headed: bool, active_req: dict[str, Any]):
+        try:
+            return await attempt(headed, active_req)
+        except WorkerError as err:
+            _mark_error_channel(err, str(active_req.get("scu_channel") or "webvpn"))
+            raise
+
+    try:
+        return await run_with_headed_fallback(
+            req, lambda headed: _attempt_with_channel(headed, req)
+        )
+    except WorkerError as err:
+        fallback_req = _carsi_fallback_req(req)
+        if fallback_req is None or not _should_try_carsi_fallback(err):
+            raise
+        reason = err.challenge_type or f"HTTP {err.http_status}"
+        print(
+            f"[scu-litget] WebVPN 通道返回 {reason}，正在自动尝试 CARSI 回退...",
+            file=sys.stderr,
+            flush=True,
+        )
+        return await run_with_headed_fallback(
+            fallback_req,
+            lambda headed: _attempt_with_channel(headed, fallback_req),
+        )
+
 
 async def handle_fetch_text(req: dict[str, Any]) -> dict[str, Any]:
-    channel = str(req.get("scu_channel") or "webvpn")
     doc_title = str(req.get("title") or "Article")
     abstract = str(req.get("abstract") or "")
     carsi_bound_path = str(req.get("carsi_bound_path") or "")
     tmp_pdf = Path(str(req["profile_dir"])).parent / f".tmp_extract_{os.getpid()}.pdf"
 
-    async def _attempt(headed: bool) -> dict[str, Any]:
+    async def _attempt(headed: bool, active_req: dict[str, Any]) -> dict[str, Any]:
+        channel = str(active_req.get("scu_channel") or "webvpn")
         captured: list[tuple[str, bytes]] = []
 
         async def _on_resp(resp: Any) -> None:
@@ -1256,15 +1357,19 @@ async def handle_fetch_text(req: dict[str, Any]) -> dict[str, Any]:
                         captured.append((resp.url, b))
 
         try:
-            async with managed_browser(req, headed=headed) as (context, page):
+            async with managed_browser(active_req, headed=headed) as (context, page):
                 page.on("response", _on_resp)
-                target_url, status, used_prebound = await navigate_target(page, req, headed=headed)
-                html_text = await page.content()
+                target_url, status, used_prebound = await navigate_target(
+                    page, active_req, headed=headed
+                )
+                html_text = await _safe_page_content(page)
                 sections = _extract_article_html_sections_safe(html_text)
                 if used_prebound and not sections:
                     _set_carsi_bound(carsi_bound_path, urlparse(target_url).hostname or "", False)
-                    _, status, _ = await navigate_target(page, req, headed=headed, force_carsi=True)
-                    html_text = await page.content()
+                    _, status, _ = await navigate_target(
+                        page, active_req, headed=headed, force_carsi=True
+                    )
+                    html_text = await _safe_page_content(page)
                     sections = _extract_article_html_sections_safe(html_text)
 
                 if sections:
@@ -1289,7 +1394,7 @@ async def handle_fetch_text(req: dict[str, Any]) -> dict[str, Any]:
                 pdf_res = await _fetch_pdf_in_session(
                     context,
                     page,
-                    req,
+                    active_req,
                     tmp_pdf,
                     headed=headed,
                     captured=captured,
@@ -1323,7 +1428,7 @@ async def handle_fetch_text(req: dict[str, Any]) -> dict[str, Any]:
             with contextlib.suppress(OSError):
                 tmp_pdf.unlink(missing_ok=True)
 
-    return await run_with_headed_fallback(req, _attempt)
+    return await _run_with_channel_fallback(req, _attempt)
 
 
 def _extract_article_html_sections_safe(html_text: str) -> list[tuple[int, str, str]]:
@@ -1466,13 +1571,15 @@ def _extract_asset_handles(page_url: str, html_text: str, doi: str, pii: str, so
 
 
 async def handle_probe_assets(req: dict[str, Any]) -> dict[str, Any]:
-    channel = str(req.get("scu_channel") or "webvpn")
     doi = str(req.get("doi") or "")
     pii = str(req.get("pii") or "")
 
-    async def _attempt(headed: bool) -> dict[str, Any]:
-        async with managed_browser(req, headed=headed) as (_, page):
-            target_url, status, _ = await navigate_target(page, req, headed=headed)
+    async def _attempt(headed: bool, active_req: dict[str, Any]) -> dict[str, Any]:
+        channel = str(active_req.get("scu_channel") or "webvpn")
+        async with managed_browser(active_req, headed=headed) as (_, page):
+            target_url, status, _ = await navigate_target(
+                page, active_req, headed=headed
+            )
             if status and status >= 400:
                 raise WorkerError(
                     "service",
@@ -1481,23 +1588,26 @@ async def handle_probe_assets(req: dict[str, Any]) -> dict[str, Any]:
                     url=page.url or target_url,
                     http_status=status,
                 )
-            html_text = await page.content()
-            assets = _extract_asset_handles(page.url, html_text, doi, pii, f"scu_{channel}_html")
+            html_text = await _safe_page_content(page)
+            assets = _extract_asset_handles(
+                page.url, html_text, doi, pii, f"scu_{channel}_html"
+            )
             return {
                 "ok": True,
                 "referer_url": page.url or target_url,
                 "assets": assets,
             }
 
-    return await run_with_headed_fallback(req, _attempt)
+    return await _run_with_channel_fallback(req, _attempt)
 
 
 async def handle_download_assets(req: dict[str, Any]) -> dict[str, Any]:
     targets: list[dict[str, Any]] = list(req.get("targets") or [])
     referer_url = str(req.get("referer_url") or "")
     timeout_ms = int(float(req.get("timeout_sec") or 35.0) * 1000)
+    pdf_only = all(not str(t.get("url") or "") for t in targets)
 
-    async def _attempt(headed: bool) -> dict[str, Any]:
+    async def _attempt(headed: bool, active_req: dict[str, Any]) -> dict[str, Any]:
         captured: list[tuple[str, bytes]] = []
 
         async def _on_resp(resp: Any) -> None:
@@ -1512,9 +1622,11 @@ async def handle_download_assets(req: dict[str, Any]) -> dict[str, Any]:
         failed: list[dict[str, Any]] = []
         last_status: int | None = None
 
-        async with managed_browser(req, headed=headed) as (context, page):
+        async with managed_browser(active_req, headed=headed) as (context, page):
             page.on("response", _on_resp)
-            _, last_status, used_prebound = await navigate_target(page, req, headed=headed)
+            _, last_status, used_prebound = await navigate_target(
+                page, active_req, headed=headed
+            )
             active_referer = page.url or referer_url
 
             for t in targets:
@@ -1524,7 +1636,7 @@ async def handle_download_assets(req: dict[str, Any]) -> dict[str, Any]:
                     pdf_res = await _fetch_pdf_in_session(
                         context,
                         page,
-                        req,
+                        active_req,
                         dest,
                         headed=headed,
                         captured=captured,
@@ -1532,15 +1644,18 @@ async def handle_download_assets(req: dict[str, Any]) -> dict[str, Any]:
                     )
                     if pdf_res is None and used_prebound:
                         _set_carsi_bound(
-                            str(req.get("carsi_bound_path") or ""),
-                            urlparse(str(req.get("target_url") or "")).hostname or "",
+                            str(active_req.get("carsi_bound_path") or ""),
+                            urlparse(str(active_req.get("target_url") or "")).hostname
+                            or "",
                             False,
                         )
-                        _, last_status, _ = await navigate_target(page, req, headed=headed, force_carsi=True)
+                        _, last_status, _ = await navigate_target(
+                            page, active_req, headed=headed, force_carsi=True
+                        )
                         pdf_res = await _fetch_pdf_in_session(
                             context,
                             page,
-                            req,
+                            active_req,
                             dest,
                             headed=headed,
                             captured=captured,
@@ -1629,7 +1744,12 @@ async def handle_download_assets(req: dict[str, Any]) -> dict[str, Any]:
                     "service",
                     f"目标资产导出未成功（首个失败项 {first_f.get('id')}: {first_f.get('reason')}）。",
                     stage="download_assets",
-                    url=str(first_f.get("url") or page.url or req.get("target_url") or ""),
+                    url=str(
+                        first_f.get("url")
+                        or page.url
+                        or active_req.get("target_url")
+                        or ""
+                    ),
                     http_status=first_f.get("http_status") or last_status,
                 )
 
@@ -1639,6 +1759,8 @@ async def handle_download_assets(req: dict[str, Any]) -> dict[str, Any]:
                 "failed": failed,
             }
 
+    if pdf_only:
+        return await _run_with_channel_fallback(req, _attempt)
     return await run_with_headed_fallback(req, _attempt)
 
 

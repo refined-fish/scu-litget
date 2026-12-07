@@ -28,6 +28,18 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Direct publisher URL used by the CARSI fallback. This intentionally mirrors
+/// the `target_for_route` policy in metadata resolution: Elsevier PII pages are
+/// always addressed on sciencedirect.com, everything else uses the landing URL.
+fn direct_carsi_target(meta: &PaperMetadata) -> Option<String> {
+    if let Some(pii) = meta.pii.as_deref() {
+        return Some(format!(
+            "https://www.sciencedirect.com/science/article/pii/{pii}"
+        ));
+    }
+    meta.landing_url.clone()
+}
+
 pub fn split_csv(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or("")
         .split(',')
@@ -274,6 +286,7 @@ async fn fetch_and_cache_l2(
         "pii": meta.pii,
         "title": meta.title,
         "abstract": meta.abstract_text,
+        "carsi_target_url": direct_carsi_target(meta),
     });
 
     let resp =
@@ -445,6 +458,7 @@ async fn load_or_probe_l3(
         "scu_channel": plan.scu_channel,
         "doi": meta.doi,
         "pii": meta.pii,
+        "carsi_target_url": direct_carsi_target(meta),
     });
     let resp =
         run_browser_action_with_auth_retry(paths, config, payload, allow_auto_login, headed).await?;
@@ -583,6 +597,7 @@ pub async fn execute_assets_l3(
         "scu_channel": l1.access_plan.scu_channel,
         "doi": l1.metadata.doi,
         "pii": l1.metadata.pii,
+        "carsi_target_url": direct_carsi_target(&l1.metadata),
         "targets": targets_json,
     });
     let resp =
@@ -643,6 +658,7 @@ pub async fn execute_pdf_l3(
         "scu_channel": l1.access_plan.scu_channel,
         "doi": l1.metadata.doi,
         "pii": l1.metadata.pii,
+        "carsi_target_url": direct_carsi_target(&l1.metadata),
         "targets": [{
             "id": "pdf-main",
             "kind": "pdf",
